@@ -80,6 +80,7 @@ class Config:
     asr_backend: str = "gigaam"
     preview_print_track_title: bool = False
     follow_muzon: bool = False
+    consent_role_name: str | None = None
 
     @classmethod
     def from_env(cls, mapping: Mapping[str, str] | None = None) -> "Config":
@@ -93,8 +94,13 @@ class Config:
         ignored = _ids(env.get("IGNORE_BOT_IDS", ""), "IGNORE_BOT_IDS",
                        required=False, max_count=32)
         follow = _flag(env, "FOLLOW_MUZON", "false")
-        users = _ids(env.get("OPTED_IN_USER_IDS", ""), "OPTED_IN_USER_IDS",
-                     required=False, max_count=16)
+        role = env.get("CONSENT_ROLE_NAME", "").strip() or None
+        if role and (len(role) > 100 or any(ord(char) < 32 or ord(char) == 127 for char in role)):
+            raise ConfigError("CONSENT_ROLE_NAME must be a valid Discord role name")
+        # Role mode replaces rather than widens the manual list.
+        users = frozenset() if role else _ids(
+            env.get("OPTED_IN_USER_IDS", ""), "OPTED_IN_USER_IDS", required=False, max_count=16
+        )
         voice = _ids(env.get("ALLOWED_VOICE_CHANNEL_IDS", ""), "ALLOWED_VOICE_CHANNEL_IDS",
                      required=not follow, max_count=16)
         request_value = env.get("REQUEST_CHANNEL_ID", "").strip()
@@ -119,5 +125,6 @@ class Config:
             asr_backend=speech.asr_backend,
             preview_print_track_title=speech.preview_print_track_title,
             follow_muzon=follow,
+            consent_role_name=role,
         )
 

@@ -169,6 +169,21 @@ class FakeVoiceChannel:
         self.guild = guild
         self.members = members
         self.connect_calls = []
+        self.voice_only = {}
+
+    @property
+    def voice_states(self):
+        roster = {
+            member.id: SimpleNamespace(channel=self, deaf=False, self_deaf=False)
+            for member in self.members
+            if member.id != self.guild.muzon.id
+            or getattr(self.guild.muzon.voice, "channel", None) is self
+        }
+        roster.update(self.voice_only)
+        transport = self.guild.voice_client
+        if transport is not None and transport.channel is self:
+            roster[51] = SimpleNamespace(channel=self, deaf=False, self_deaf=False)
+        return roster
 
     async def connect(self, **kwargs):
         self.connect_calls.append(kwargs)
@@ -217,12 +232,19 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.muzon = SimpleNamespace(id=52, bot=True, voice=None)
         self.bot = SimpleNamespace(id=53, bot=True)
         self.guest = SimpleNamespace(id=44, bot=False)
+        self.cached = {
+            member.id: member for member in (self.user, self.other, self.muzon, self.bot, self.guest)
+        }
         self.guild = SimpleNamespace(
-            id=54, unavailable=False, voice_client=None, get_member=lambda _: self.muzon,
-            me=SimpleNamespace(voice=SimpleNamespace(deaf=False, self_deaf=False)),
+            id=54, unavailable=False, voice_client=None, get_member=self.cached.get,
+            me=SimpleNamespace(id=51, bot=True, voice=SimpleNamespace(deaf=False, self_deaf=False)),
+            muzon=self.muzon,
         )
+        self.cached[51] = self.guild.me
+        self.guild.fetch_member = AsyncMock(side_effect=lambda uid: self.cached.get(uid))
         self.room = FakeVoiceChannel(56, self.guild, [self.user, self.other, self.muzon, self.bot])
         self.second = FakeVoiceChannel(57, self.guild, list(self.room.members))
+        self.guild.voice_channels = [self.room, self.second]
         self.text = FakeTextChannel(self.guild)
         self.remote.is_ready = lambda: True
         self.remote.get_guild = lambda snowflake: self.guild if snowflake == 54 else None
@@ -367,6 +389,166 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.room.members.remove(self.guest)
         await self.remote.on_voice_state_update(self.guest, SimpleNamespace(channel=self.room), SimpleNamespace(channel=None))
         self.assertTrue(self.remote.allowed_user_ids)
+
+    async def test_uncached_roster_rest_resolves_opted_in_and_cold_muzon(self):
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        uncached = {uid: self.cached.pop(uid) for uid in (42, 43, 52)}
+        self.room.members = [self.bot]
+        self.room.voice_only = {
+            uid: SimpleNamespace(channel=self.room, deaf=False, self_deaf=False)
+            for uid in uncached
+        }
+        self.guild.fetch_member = AsyncMock(side_effect=uncached.get)
+        await self.remote._reconcile()
+        self.assertEqual(self.remote.allowed_user_ids, {42, 43})
+        self.assertEqual(self.guild.fetch_member.await_count, 3)
+        sink = self.guild.voice_client.sink
+        chunk = SimpleNamespace(pcm=bytes(3840))
+        for source in (discord.Object(id=44), discord.Object(id=52), discord.Object(id=53), None):
+            sink.write(chunk, source)
+        self.assertTrue(self.remote._frames.empty())
+        sink.write(chunk, discord.Object(id=42))
+        sink.write(chunk, discord.Object(id=43))
+        self.assertEqual(self.remote._frames.get_nowait()[1], 42)
+        self.assertEqual(self.remote._frames.get_nowait()[1], 43)
+        self.assertEqual(self.guild.fetch_member.await_count, 3)
+
+    async def test_uncached_bystander_without_event_stops_before_asr(self):
+        import asyncio
+        from unittest.mock import Mock
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        self.remote.engine = Mock()
+        self.remote.engine.tick.return_value = []
+        await self.remote._reconcile()
+        self.guild.voice_client.sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
+        self.cached.pop(44)
+        self.room.voice_only[44] = SimpleNamespace(channel=self.room)
+        task = asyncio.create_task(self.remote._audio_pump())
+        try:
+            await asyncio.sleep(0.08)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.remote.engine.feed.assert_not_called()
+        self.assertFalse(self.remote.allowed_user_ids)
+        with self.assertNoLogs("ds_pult.discord_bot", "INFO"):
+            await self.remote._relay(self.user.id, "skip", self.remote.generation)
+        self.remote._voice_diag_time = -20
+        with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
+            await self.remote._reconcile()
+        self.assertIn("state=waiting_member_identity", "\n".join(logs.output))
+        self.assertIsNone(self.guild.voice_client.sink)
+
+    async def test_room_change_during_rest_lookup_cannot_authorize_stale_audio(self):
+        import asyncio
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        removed = self.cached.pop(42)
+        started, changed = asyncio.Event(), asyncio.Event()
+
+        async def fetch(user_id):
+            self.assertEqual(user_id, 42)
+            started.set()
+            await changed.wait()
+            return removed
+
+        self.guild.fetch_member = AsyncMock(side_effect=fetch)
+        task = asyncio.create_task(self.remote._reconcile())
+        await started.wait()
+        self.muzon.voice.channel = self.second
+        changed.set()
+        await task
+        self.assertFalse(self.remote.allowed_user_ids)
+        self.assertIsNone(self.guild.voice_client)
+
+    async def test_exact_consent_role_supersedes_manual_ids_and_can_be_revoked(self):
+        from dataclasses import replace
+        from time import monotonic
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        role = SimpleNamespace(id=70, name="Чупеп", managed=False)
+        self.guild.roles = [role]
+        self.user.roles = [role]
+        self.other.roles = []
+        self.remote.config = replace(self.config, consent_role_name="Чупеп")
+        await self.remote._reconcile()
+        self.assertIsNone(self.guild.voice_client.sink)
+        self.assertFalse(self.remote.allowed_user_ids)
+        self.other.roles = [role]
+        self.remote._role_checks.clear()
+        await self.remote._reconcile()
+        self.assertEqual(self.remote.allowed_user_ids, {42, 43})
+        old_sink = self.guild.voice_client.sink
+        self.remote._role_checks[43] = (True, monotonic() - 21)
+        with self.assertNoLogs("ds_pult.discord_bot", "INFO"):
+            await self.remote._relay(43, "skip", self.remote.generation)
+        self.other.roles = []
+        await self.remote._reconcile()
+        self.assertIsNone(self.guild.voice_client.sink)
+        old_sink.write(SimpleNamespace(pcm=bytes(3840)), discord.Object(id=43))
+        self.assertTrue(self.remote._frames.empty())
+
+    async def test_missing_duplicate_default_and_replaced_consent_role_fail_closed(self):
+        from dataclasses import replace
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        self.remote.config = replace(self.config, consent_role_name="Чупеп")
+        self.guild.roles = []
+        await self.remote._reconcile()
+        self.assertFalse(self.remote.allowed_user_ids)
+        default = SimpleNamespace(id=self.guild.id, name="Чупеп", managed=False)
+        self.guild.roles = [default]
+        await self.remote._reconcile()
+        self.assertFalse(self.remote.allowed_user_ids)
+        first = SimpleNamespace(id=70, name="Чупеп", managed=False)
+        second = SimpleNamespace(id=71, name="Чупеп", managed=False)
+        self.guild.roles = [first, second]
+        await self.remote._reconcile()
+        self.assertFalse(self.remote.allowed_user_ids)
+        self.guild.roles = [first]
+        self.user.roles = self.other.roles = [first]
+        await self.remote._reconcile()
+        self.assertEqual(self.remote.allowed_user_ids, {42, 43})
+        self.guild.roles = [second]
+        self.user.roles = self.other.roles = [second]
+        with self.assertNoLogs("ds_pult.discord_bot", "INFO"):
+            await self.remote._relay(42, "skip", self.remote.generation)
+        await self.remote._reconcile()
+        self.assertFalse(self.remote.allowed_user_ids)
+
+    async def test_role_lookup_failure_revokes_cached_consent_before_its_expiry(self):
+        from dataclasses import replace
+        from time import monotonic
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        role = SimpleNamespace(id=70, name="Чупеп", managed=False)
+        self.guild.roles = [role]
+        self.user.roles = self.other.roles = [role]
+        self.remote.config = replace(self.config, consent_role_name="Чупеп")
+        await self.remote._reconcile()
+        self.assertEqual(self.remote.allowed_user_ids, {42, 43})
+        self.remote._role_checks[42] = (True, monotonic() - 11)
+        self.guild.fetch_member = AsyncMock(side_effect=TimeoutError)
+        await self.remote._reconcile()
+        self.assertIsNone(self.guild.voice_client.sink)
+        self.assertFalse(self.remote.allowed_user_ids)
+
+    async def test_diagnostics_separate_callback_from_eligible_pcm(self):
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        with self.assertLogs("ds_pult.discord_bot", level="INFO") as logs:
+            await self.remote._reconcile()
+            sink = self.guild.voice_client.sink
+            chunk = SimpleNamespace(pcm=bytes(3840))
+            sink.write(chunk, None)
+            sink.write(chunk, self.user)
+            self.remote._voice_diag_time = -20
+            await self.remote._reconcile()
+        combined = "\n".join(logs.output)
+        self.assertIn("state=eligible", combined)
+        self.assertIn("receive callback registered", combined)
+        self.assertIn("callbacks=2 queued_pcm=1", combined)
+        self.assertEqual(self.remote._frames.qsize(), 1)
 
 
 if __name__ == "__main__":

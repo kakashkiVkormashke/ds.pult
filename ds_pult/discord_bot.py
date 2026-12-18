@@ -16,6 +16,10 @@ from .protocol import ProtocolError, encode_play, encode_playlist_next, encode_s
 log = logging.getLogger(__name__)
 _QUEUE_FRAMES = 64
 _MAX_AUDIO_AGE = 0.30
+_MAX_MEMBER_LOOKUPS = 4
+_MEMBER_LOOKUP_TIMEOUT = 3.0
+_ROLE_REFRESH_AFTER = 10.0
+_ROLE_CHECK_MAX_AGE = 20.0
 
 
 def _downsample(pcm: bytes) -> bytes:
@@ -56,10 +60,12 @@ class _LiveSink(discord.sinks.Sink):
         self.generation = generation
 
     def write(self, data, user):
-        # If the identity has not been resolved to a Discord member, drop it.
-        if user is None or getattr(user, "bot", True):
+        self.remote._count_voice_frame()
+        # A genuine Discord Object can be populated from Pycord's
+        # authenticated voice speaker mapping despite a cold member cache.
+        if not isinstance(user, discord.Object) and getattr(user, "bot", None) is not False:
             return
-        user_id = user.id
+        user_id = getattr(user, "id", None)
         if (
             self.generation != self.remote.generation
             or user_id not in self.remote.allowed_user_ids
@@ -73,9 +79,10 @@ class _LiveSink(discord.sinks.Sink):
                 (self.generation, user_id, time.monotonic(), pcm)
             )
         except Full:
-            # Failing closed avoids piecing together unrelated snippets.
             with self.remote._overflow_lock:
                 self.remote._overflow = True
+        else:
+            self.remote._count_voice_frame(queued=True)
 
     def cleanup(self):
         self.finished = True
@@ -95,6 +102,15 @@ class VoiceRemote(discord.Client):
         self.generation = 0
         self.allowed_user_ids: frozenset[int] = frozenset()
         self._room_id: int | None = None
+        self._active_roster: frozenset[int] = frozenset()
+        self._roles: dict[int, bool] = {}
+        self._role_identity: int | None = None
+        self._role_checks: dict[int, tuple[bool, float]] = {}
+        self._voice_diag_lock = Lock()
+        self._voice_diag_callbacks = 0
+        self._voice_diag_queued = 0
+        self._voice_diag_last = None
+        self._voice_diag_time = 0.0
         self._frames: Queue[tuple[int, int, float, bytes]] = Queue(_QUEUE_FRAMES)
         self._overflow = False
         self._overflow_lock = Lock()
@@ -105,40 +121,161 @@ class VoiceRemote(discord.Client):
         self._identity_rejected = False
         self._gateway_available = True
 
-    def _expected_room(self):
+    def _count_voice_frame(self, *, queued=False):
+        with self._voice_diag_lock:
+            if queued:
+                self._voice_diag_queued += 1
+            else:
+                self._voice_diag_callbacks += 1
+
+    def _voice_diagnostic(self, state, *, visible_humans=0, allowed=0, unknown=0, roster_size=0):
+        now = time.monotonic()
+        summary = (state, visible_humans, allowed, unknown, roster_size)
+        with self._voice_diag_lock:
+            callbacks, queued = self._voice_diag_callbacks, self._voice_diag_queued
+        elapsed = now - self._voice_diag_time
+        if self._voice_diag_last is None or elapsed >= 15 or (
+            elapsed >= 2 and summary != self._voice_diag_last
+        ):
+            self._voice_diag_last = summary
+            self._voice_diag_time = now
+            log.info(
+                "Voice diagnostic: state=%s roster=%d humans=%d unresolved=%d allowed=%d callbacks=%d queued_pcm=%d",
+                state, roster_size, visible_humans, unknown, allowed, callbacks, queued,
+            )
+
+    def _candidate_room(self):
         guild = self.get_guild(self.config.guild_id)
         if guild is None or guild.unavailable:
             return None
-        muzon = guild.get_member(self.config.muzon_id)
-        voice = muzon.voice if muzon is not None and muzon.bot else None
-        room = voice.channel if voice else None
-        if (
-            isinstance(room, discord.VoiceChannel)
-            and (self.config.follow_muzon or room.id in self.config.voice_channel_ids)
-        ):
+        for room in guild.voice_channels:
+            if (
+                isinstance(room, discord.VoiceChannel)
+                and (self.config.follow_muzon or room.id in self.config.voice_channel_ids)
+                and self.config.muzon_id in room.voice_states
+            ):
+                return room
+        return None
+
+    def _bot_role(self, guild, user_id) -> bool | None:
+        member = guild.get_member(user_id)
+        cached = getattr(member, "bot", None)
+        if isinstance(cached, bool):
+            return cached
+        if self.user is not None and self.user.id == user_id:
+            return True
+        return self._roles.get(user_id)
+
+    def _expected_room(self):
+        room = self._candidate_room()
+        if room is not None and self._bot_role(room.guild, self.config.muzon_id) is True:
             return room
         return None
+
+    def _consent_role(self, guild):
+        name = self.config.consent_role_name
+        if name is None:
+            return None
+        matches = [role for role in guild.roles if role.name == name]
+        if len(matches) != 1 or matches[0].id == guild.id or matches[0].managed:
+            return None
+        role_id = matches[0].id
+        if self._role_identity is None:
+            self._role_identity = role_id
+        return role_id if self._role_identity == role_id else None
+
+    async def _resolve_roles(self, room, roster, role_id):
+        # The bot flag can be reused. Role membership needs a fresh REST
+        # member rather than Pycord's gateway cache.
+        self._roles = {uid: bot for uid, bot in self._roles.items() if uid in roster}
+        self._role_checks = {uid: check for uid, check in self._role_checks.items() if uid in roster}
+        now = time.monotonic()
+        missing = []
+        for uid in roster:
+            bot = self._bot_role(room.guild, uid)
+            previous = self._role_checks.get(uid)
+            if bot is None or (
+                bot is False and role_id is not None
+                and (previous is None or now - previous[1] >= _ROLE_REFRESH_AFTER)
+            ):
+                missing.append(uid)
+        if not missing:
+            return {}, {}, set()
+        missing.sort(key=lambda uid: (
+            uid != self.config.muzon_id, self._role_checks.get(uid, (False, 0.0))[1],
+            uid not in self.config.opted_in_user_ids, uid,
+        ))
+
+        async def fetch(user_id):
+            started = time.monotonic()
+            try:
+                member = await asyncio.wait_for(
+                    room.guild.fetch_member(user_id), timeout=_MEMBER_LOOKUP_TIMEOUT,
+                )
+            except (discord.DiscordException, OSError, TimeoutError):
+                return user_id, None, None
+            bot = getattr(member, "bot", None)
+            if getattr(member, "id", None) != user_id or not isinstance(bot, bool):
+                return user_id, None, None
+            consent = None
+            if bot is False and role_id is not None:
+                consent = (any(role.id == role_id for role in member.roles), started)
+            return user_id, bot, consent
+
+        roles, consents, failed = {}, {}, set()
+        for uid, bot, consent in await asyncio.gather(
+            *(fetch(uid) for uid in missing[:_MAX_MEMBER_LOOKUPS])
+        ):
+            if bot is None:
+                failed.add(uid)
+                continue
+            roles[uid] = bot
+            if consent is not None:
+                consents[uid] = consent
+        return roles, consents, failed
 
     def _voice_is_live(self, room) -> bool:
         vc = room.guild.voice_client
         if vc is None or not vc.is_connected() or getattr(vc.channel, "id", None) != room.id:
             return False
-        member = room.guild.me
-        voice = member.voice if member is not None else None
+        voice = room.voice_states.get(self.config.bot_id)
         return bool(
             voice is not None and not voice.deaf and not voice.self_deaf
             and vc.is_dave_connection()
         )
 
-    def _room_users(self, room) -> frozenset[int]:
+    def _room_users(self, room, roster):
         ignored = self.config.ignored_bot_ids | {self.config.muzon_id, self.config.bot_id}
-        humans = frozenset(member.id for member in room.members if not member.bot)
-        return humans - ignored if humans <= self.config.opted_in_user_ids else frozenset()
+        roles = {uid: self._bot_role(room.guild, uid) for uid in roster}
+        humans = frozenset(uid for uid, bot in roles.items() if bot is False)
+        unknown = sum(bot is None for bot in roles.values())
+        if unknown:
+            return "waiting_member_identity", humans, frozenset(), unknown
+        if self.config.consent_role_name is not None:
+            if self._consent_role(room.guild) is None:
+                return "waiting_consent_role", humans, frozenset(), 0
+            now = time.monotonic()
+            checks = [self._role_checks.get(uid) for uid in humans]
+            if any(check is None or now - check[1] >= _ROLE_CHECK_MAX_AGE for check in checks):
+                return "waiting_role_verification", humans, frozenset(), 0
+            if not all(check[0] for check in checks):
+                return "waiting_consent", humans, frozenset(), 0
+        elif not humans <= self.config.opted_in_user_ids:
+            return "waiting_consent", humans, frozenset(), 0
+        users = humans - ignored
+        return "eligible" if users else "no_eligible_room_members", humans, users, 0
+
+    def _roster_is_current(self, room):
+        roster = frozenset(room.voice_states)
+        if roster != self._active_roster:
+            return False
+        return self._room_users(room, roster)[2] == self.allowed_user_ids
 
     def _invalidate(self):
         self.generation += 1
         self.allowed_user_ids = frozenset()
         self._room_id = None
+        self._active_roster = frozenset()
         while True:
             try:
                 self._frames.get_nowait()
@@ -187,6 +324,22 @@ class VoiceRemote(discord.Client):
             self._invalidate()
             await self._safe_reconcile()
 
+    async def on_member_update(self, before, after):
+        # Opportunistic without Members intent; REST expiry still applies.
+        if self.config.consent_role_name is None or after.guild.id != self.config.guild_id:
+            return
+        role_id = self._consent_role(after.guild)
+        if role_id is None:
+            return
+        had_role = any(role.id == role_id for role in before.roles)
+        has_role = any(role.id == role_id for role in after.roles)
+        if had_role != has_role:
+            self._role_checks.pop(after.id, None)
+            room = self._candidate_room()
+            if room is not None and after.id in room.voice_states:
+                self._invalidate()
+                await self._safe_reconcile()
+
     async def _follow_loop(self):
         while True:
             await asyncio.sleep(4)
@@ -206,11 +359,37 @@ class VoiceRemote(discord.Client):
                 return
             guild = self.get_guild(self.config.guild_id)
             vc = guild.voice_client if guild is not None else None
-            room = self._expected_room()
+            room = self._candidate_room()
             if room is None:
                 if vc is not None or self._room_id is not None:
                     self._invalidate()
+                self._roles.clear()
+                self._role_checks.clear()
                 if vc is not None:
+                    await vc.disconnect(force=True)
+                return
+            roster = frozenset(room.voice_states)
+            if self._room_id is not None and not self._roster_is_current(room):
+                self._invalidate()
+            generation = self.generation
+            role_id = self._consent_role(room.guild)
+            resolved, consents, failed = await self._resolve_roles(room, roster, role_id)
+            candidate = self._candidate_room()
+            if (
+                generation != self.generation or not self._gateway_available
+                or candidate is None or candidate.id != room.id
+                or candidate.guild.id != room.guild.id or frozenset(candidate.voice_states) != roster
+                or self._consent_role(candidate.guild) != role_id
+            ):
+                return
+            self._roles.update(resolved)
+            for uid in failed:
+                self._role_checks.pop(uid, None)
+            self._role_checks.update(consents)
+            if self._bot_role(room.guild, self.config.muzon_id) is not True:
+                self._voice_diagnostic("waiting_muzon_identity")
+                if vc is not None:
+                    self._invalidate()
                     await vc.disconnect(force=True)
                 return
             if vc is not None and (
@@ -224,8 +403,23 @@ class VoiceRemote(discord.Client):
                 if not self._gateway_available or self._expected_room() != room:
                     await vc.disconnect(force=True)
                     return
-            users = self._room_users(room) if self._voice_is_live(room) else frozenset()
-            if self._room_id == room.id and users == self.allowed_user_ids and vc.is_recording():
+            roster = frozenset(room.voice_states)
+            live = self._voice_is_live(room)
+            state, humans, users, unknown = self._room_users(room, roster)
+            if not live:
+                users = frozenset()
+            if not vc.is_connected():
+                state = "waiting_voice_transport"
+            elif not vc.is_dave_connection():
+                state = "waiting_dave"
+            elif not live:
+                state = "waiting_voice_state_or_undeafen"
+            self._voice_diagnostic(
+                state, visible_humans=len(humans), allowed=len(users),
+                unknown=unknown, roster_size=len(roster),
+            )
+            if (self._room_id == room.id and roster == self._active_roster
+                    and users == self.allowed_user_ids and vc.is_recording()):
                 return
 
             self._invalidate()
@@ -234,10 +428,13 @@ class VoiceRemote(discord.Client):
             if not users:
                 return
             self._room_id = room.id
+            self._active_roster = roster
             self.allowed_user_ids = users
             try:
                 vc.start_recording(_LiveSink(self, self.generation))
-            except Exception:
+                log.info("Voice diagnostic: receive callback registered.")
+            except Exception as exc:
+                log.warning("Voice diagnostic: receive setup failed (%s).", type(exc).__name__)
                 self._invalidate()
                 raise
 
@@ -268,6 +465,12 @@ class VoiceRemote(discord.Client):
     async def _audio_pump(self):
         loop = asyncio.get_running_loop()
         while True:
+            # Unknown users can enter the roster with no member update event.
+            if self._room_id is not None:
+                room = self._expected_room()
+                if (room is None or room.id != self._room_id or not self._voice_is_live(room)
+                        or not self._roster_is_current(room)):
+                    self._invalidate()
             generation = self.generation
             frames = []
             for _ in range(32):
@@ -311,7 +514,7 @@ class VoiceRemote(discord.Client):
         room = self._expected_room()
         if (
             room is None or room.id != self._room_id or not self._voice_is_live(room)
-            or user_id not in self.allowed_user_ids or user_id not in self._room_users(room)
+            or user_id not in self.allowed_user_ids or not self._roster_is_current(room)
         ):
             return
         envelope = dict(guild_id=room.guild.id, voice_channel_id=room.id, user_id=user_id)
@@ -349,6 +552,9 @@ def make_client(config, engine):
 
 
 def run(config, engine):
+    # Upstream handshake diagnostics can contain transient credentials.
+    logging.getLogger("discord.voice").setLevel(logging.CRITICAL + 1)
+    logging.getLogger("discord.gateway").setLevel(logging.CRITICAL + 1)
     if not config.dry_run:
         raise ValueError("This preview cannot send commands: keep DRY_RUN enabled")
     client = make_client(config, engine)
