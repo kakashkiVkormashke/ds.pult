@@ -38,13 +38,25 @@ class ConfigTest(unittest.TestCase):
     def test_missing_and_invalid_configuration_fails_closed(self):
         for key, value in [
             ("DRY_RUN", "yes"), ("DISCORD_TOKEN", " "),
-            ("PULT_BOT_ID", "102"), ("OPTED_IN_USER_IDS", ""),
+            ("PULT_BOT_ID", "102"),
             ("OPTED_IN_USER_IDS", "103"), ("REQUEST_CHANNEL_ID", "203"),
             ("ALLOWED_VOICE_CHANNEL_IDS", "204,204"),
             ("PULT_BOT_ID", str(1 << 64)), ("DISCORD_GUILD_ID", "0201"),
         ]:
             with self.subTest(key=key, value=value), self.assertRaises(ConfigError):
                 Config.from_env(ENV | {key: value})
+
+    def test_explicit_follow_mode_and_empty_consents(self):
+        cfg = Config.from_env(ENV | {"FOLLOW_MUZON":"true", "ALLOWED_VOICE_CHANNEL_IDS":"", "OPTED_IN_USER_IDS":""})
+        self.assertTrue(cfg.follow_muzon)
+        self.assertFalse(cfg.voice_channel_ids)
+        self.assertFalse(cfg.opted_in_user_ids)
+        self.assertTrue(cfg.dry_run)
+        self.assertFalse(Config.from_env(ENV).follow_muzon)
+        for values in [{"FOLLOW_MUZON":"yes"}, {"ALLOWED_VOICE_CHANNEL_IDS":""},
+                       {"FOLLOW_MUZON":"true", "DRY_RUN":"false"}]:
+            with self.assertRaises(ConfigError):
+                Config.from_env(ENV | values)
 
 
 class ProtocolTest(unittest.TestCase):
@@ -163,3 +175,4 @@ class PlayTest(unittest.TestCase):
                 decode_relay(changed, footer, now=NOW)
         with self.assertRaises(ProtocolError):
             decode_relay(visible, "", now=NOW)
+

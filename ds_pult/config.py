@@ -79,6 +79,7 @@ class Config:
     model_dir: Path
     asr_backend: str = "gigaam"
     preview_print_track_title: bool = False
+    follow_muzon: bool = False
 
     @classmethod
     def from_env(cls, mapping: Mapping[str, str] | None = None) -> "Config":
@@ -91,10 +92,11 @@ class Config:
         muzon = parse_id(env.get("MUZON_BOT_ID", "").strip(), "MUZON_BOT_ID")
         ignored = _ids(env.get("IGNORE_BOT_IDS", ""), "IGNORE_BOT_IDS",
                        required=False, max_count=32)
+        follow = _flag(env, "FOLLOW_MUZON", "false")
         users = _ids(env.get("OPTED_IN_USER_IDS", ""), "OPTED_IN_USER_IDS",
-                     required=True, max_count=16)
+                     required=False, max_count=16)
         voice = _ids(env.get("ALLOWED_VOICE_CHANNEL_IDS", ""), "ALLOWED_VOICE_CHANNEL_IDS",
-                     required=True, max_count=16)
+                     required=not follow, max_count=16)
         request_value = env.get("REQUEST_CHANNEL_ID", "").strip()
         request_channel = parse_id(request_value, "REQUEST_CHANNEL_ID") if request_value else None
         if pult == muzon or {pult, muzon} & ignored:
@@ -116,4 +118,6 @@ class Config:
             model_dir=speech.model_dir,
             asr_backend=speech.asr_backend,
             preview_print_track_title=speech.preview_print_track_title,
+            follow_muzon=follow,
         )
+

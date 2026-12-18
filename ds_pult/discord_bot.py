@@ -114,7 +114,7 @@ class VoiceRemote(discord.Client):
         room = voice.channel if voice else None
         if (
             isinstance(room, discord.VoiceChannel)
-            and room.id in self.config.voice_channel_ids
+            and (self.config.follow_muzon or room.id in self.config.voice_channel_ids)
         ):
             return room
         return None
@@ -355,4 +355,5 @@ def run(config, engine):
     client.run(config.token)
     if client._identity_rejected:
         raise RuntimeError("Discord token does not belong to configured remote bot")
+
 

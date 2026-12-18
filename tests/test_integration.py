@@ -317,6 +317,58 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("recognized playlist_next; no Discord message sent", "\n".join(logs.output))
         self.text.send.assert_not_awaited()
 
+    async def test_explicit_follow_any_voice_only_in_configured_guild(self):
+        from dataclasses import replace
+        self.remote.config = replace(self.config, follow_muzon=True, voice_channel_ids=frozenset())
+        self.room.id = 777
+        self.second.id = 888
+        self.muzon.guild = self.guild
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        await self.remote._reconcile()
+        self.assertIs(self.guild.voice_client.channel, self.room)
+        old_sink = self.guild.voice_client.sink
+        self.muzon.voice.channel = self.second
+        await self.remote.on_voice_state_update(self.muzon, SimpleNamespace(channel=self.room), SimpleNamespace(channel=self.second))
+        self.assertIs(self.guild.voice_client.channel, self.second)
+        old_sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
+        self.assertTrue(self.remote._frames.empty())
+        self.muzon.voice = None
+        await self.remote.on_voice_state_update(self.muzon, SimpleNamespace(channel=self.second), SimpleNamespace(channel=None))
+        self.assertIsNone(self.guild.voice_client)
+        self.remote.get_guild = lambda _: None
+        self.assertIsNone(self.remote._expected_room())
+
+    async def test_follow_still_rejects_stage_and_empty_consents(self):
+        from dataclasses import replace
+        self.remote.config = replace(self.config, follow_muzon=True, voice_channel_ids=frozenset(), opted_in_user_ids=frozenset())
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        await self.remote._reconcile()
+        self.assertFalse(self.remote.allowed_user_ids)
+        self.assertIsNone(self.guild.voice_client.sink)
+        self.muzon.voice.channel = SimpleNamespace(id=999)  # Not an ordinary voice channel.
+        await self.remote._reconcile()
+        self.assertIsNone(self.guild.voice_client)
+
+    async def test_unconsenting_join_immediately_invalidates_then_resumes(self):
+        from dataclasses import replace
+        self.remote.config = replace(self.config, follow_muzon=True)
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        await self.remote._reconcile()
+        sink = self.guild.voice_client.sink
+        sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
+        self.guest.guild = self.guild
+        self.room.members.append(self.guest)
+        await self.remote.on_voice_state_update(self.guest, SimpleNamespace(channel=None), SimpleNamespace(channel=self.room))
+        self.assertFalse(self.remote.allowed_user_ids)
+        self.assertTrue(self.remote._frames.empty())
+        self.assertIsNone(self.guild.voice_client.sink)
+        sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
+        self.assertTrue(self.remote._frames.empty())
+        self.room.members.remove(self.guest)
+        await self.remote.on_voice_state_update(self.guest, SimpleNamespace(channel=self.room), SimpleNamespace(channel=None))
+        self.assertTrue(self.remote.allowed_user_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
+
