@@ -115,7 +115,9 @@ class VoiceRemote(discord.Client):
         self._overflow = False
         self._overflow_lock = Lock()
         self._reconcile_lock = asyncio.Lock()
-        self._tasks: list[asyncio.Task] = []
+        # Pycord owns Client._tasks for its scheduled gateway events.
+        self._pult_tasks: list[asyncio.Task] = []
+        self._pult_closing = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ds-pult-asr")
         self._worker_generation = -1
         self._identity_rejected = False
@@ -283,14 +285,16 @@ class VoiceRemote(discord.Client):
                 break
 
     async def on_ready(self):
+        if self._pult_closing or self.is_closed():
+            return
         if self.user is None or self.user.id != self.config.bot_id:
             log.error("Discord token does not belong to configured remote bot.")
             self._identity_rejected = True
             await self.close()
             return
         self._gateway_available = True
-        if not self._tasks:
-            self._tasks = [
+        if not self._pult_tasks:
+            self._pult_tasks = [
                 asyncio.create_task(self._audio_pump(), name="ds-pult-audio"),
                 asyncio.create_task(self._follow_loop(), name="ds-pult-follow"),
             ]
@@ -302,6 +306,8 @@ class VoiceRemote(discord.Client):
         self._invalidate()
 
     async def on_resumed(self):
+        if self._pult_closing or self.is_closed():
+            return
         self._gateway_available = True
         await self._safe_reconcile()
 
@@ -355,7 +361,7 @@ class VoiceRemote(discord.Client):
 
     async def _reconcile(self):
         async with self._reconcile_lock:
-            if self.is_closed() or not self.is_ready() or not self._gateway_available:
+            if self._pult_closing or self.is_closed() or not self.is_ready() or not self._gateway_available:
                 return
             guild = self.get_guild(self.config.guild_id)
             vc = guild.voice_client if guild is not None else None
@@ -399,8 +405,14 @@ class VoiceRemote(discord.Client):
                 await vc.disconnect(force=True)
                 vc = None
             if vc is None:
+                if (self._pult_closing or self.is_closed() or not self.is_ready()
+                        or not self._gateway_available or self._expected_room() != room):
+                    return
                 vc = await room.connect(cls=_MutedVoiceClient, timeout=12.0)
-                if not self._gateway_available or self._expected_room() != room:
+                # Our own Discord voice-state update can legitimately change
+                # generation here. Check lifecycle and room, not that counter.
+                if (self._pult_closing or self.is_closed() or not self.is_ready()
+                        or not self._gateway_available or self._expected_room() != room):
                     await vc.disconnect(force=True)
                     return
             roster = frozenset(room.voice_states)
@@ -535,12 +547,14 @@ class VoiceRemote(discord.Client):
             log.info("Preview: recognized track title %r.", content)
 
     async def close(self):
+        self._pult_closing = True
+        self._gateway_available = False
         self._invalidate()
         me = asyncio.current_task()
-        for task in self._tasks:
+        for task in self._pult_tasks:
             if task is not me:
                 task.cancel()
-        await asyncio.gather(*(task for task in self._tasks if task is not me), return_exceptions=True)
+        await asyncio.gather(*(task for task in self._pult_tasks if task is not me), return_exceptions=True)
         try:
             await super().close()
         finally:

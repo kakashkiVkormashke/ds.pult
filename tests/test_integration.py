@@ -250,6 +250,78 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.remote.get_guild = lambda snowflake: self.guild if snowflake == 54 else None
         self.remote.get_channel = lambda snowflake: self.text if snowflake == 55 else None
 
+    async def test_pycord_dispatch_keeps_sdk_tasks_separate_from_pult_workers(self):
+        import asyncio
+
+        ready = asyncio.Event()
+        async def idle_worker():
+            await asyncio.Event().wait()
+
+        self.remote._connection.user = SimpleNamespace(id=self.config.bot_id)
+        self.remote._audio_pump = idle_worker
+        self.remote._follow_loop = idle_worker
+        self.remote._safe_reconcile = AsyncMock(side_effect=ready.set)
+        self.remote.dispatch("ready")
+        await asyncio.wait_for(ready.wait(), timeout=1)
+        self.assertIsInstance(self.remote._tasks, set)
+        workers = tuple(self.remote._pult_tasks)
+        self.assertEqual(len(workers), 2)
+        self.assertTrue(all(not task.done() for task in workers))
+        ready.clear()
+        self.remote.dispatch("ready")
+        await asyncio.wait_for(ready.wait(), timeout=1)
+        self.assertEqual(tuple(self.remote._pult_tasks), workers)
+        await self.remote.close()
+        self.assertTrue(all(task.cancelled() for task in workers))
+
+    async def test_shutdown_disconnects_late_voice_connect_without_a_sink(self):
+        import asyncio
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        entered, release = asyncio.Event(), asyncio.Event()
+        connect = self.room.connect
+        connected = []
+
+        async def late_connect(**kwargs):
+            entered.set()
+            await release.wait()
+            transport = await connect(**kwargs)
+            connected.append(transport)
+            return transport
+
+        self.room.connect = late_connect
+        pending = asyncio.create_task(self.remote._reconcile())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        try:
+            await asyncio.wait_for(self.remote.close(), timeout=1)
+        finally:
+            release.set()
+        await asyncio.wait_for(pending, timeout=1)
+        self.assertTrue(self.remote.is_closed())
+        self.assertIsNone(self.guild.voice_client, "shutdown must disconnect late voice")
+        self.assertIsNone(connected[0].sink)
+        self.assertFalse(self.remote.allowed_user_ids)
+        await asyncio.wait_for(self.remote.close(), timeout=1)
+
+    async def test_cancelled_close_can_be_retried_without_reopening_capture(self):
+        import asyncio
+
+        entered = asyncio.Event()
+        async def first_close_blocks():
+            if not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+
+        self.remote.http.close = AsyncMock(side_effect=first_close_blocks)
+        first = asyncio.create_task(self.remote.close())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        self.assertFalse(self.remote.is_closed())
+        await asyncio.wait_for(self.remote.close(), timeout=1)
+        self.assertTrue(self.remote.is_closed())
+        self.assertFalse(self.remote._gateway_available)
+
     async def test_follow_and_discard_bot_unknown_and_stale_frames(self):
         self.muzon.voice = SimpleNamespace(channel=self.room)
         await self.remote._reconcile()
