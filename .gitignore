@@ -12,3 +12,8 @@ models/
 *.wav
 *.pcm
 *.log
+*.gguf
+*.onnx
+*.sqlite3
+*.key
+*.pem

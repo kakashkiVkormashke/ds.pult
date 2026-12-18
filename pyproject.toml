@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ds-pult"
+version = "0.1.0"
+description = "Локальный голосовой пульт для музыкального бота в Discord"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "py-cord[voice] @ git+https://github.com/Pycord-Development/pycord.git@9f7dd1656b8a52910abfc7162c140ab0ac76203c",
+  "davey==0.1.6",
+  "vosk==0.3.45",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.3,<9"]
+
+[project.scripts]
+ds-pult = "ds_pult.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["ds_pult*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
