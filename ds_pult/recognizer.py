@@ -7,8 +7,10 @@ import math
 import sys
 import time
 from array import array
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Callable
 
 from .protocol import MAX_QUERY_LENGTH
@@ -80,6 +82,8 @@ class SpeechEngine:
         ):
             raise ValueError("wake and skip phrases must contain ordinary words")
         self._clock = _clock
+        self._asr_diag = Counter()
+        self._diag_lock = Lock()
         self._max_speakers = max_speakers
         self._window = window_seconds
         if not isinstance(rms_floor, int) or not 1 <= rms_floor <= 32768:
@@ -122,6 +126,15 @@ class SpeechEngine:
 
         return decode
 
+    def _note(self, key: str) -> None:
+        # Fixed stage labels only. This is called per utterance/decision, not per sample.
+        with self._diag_lock:
+            self._asr_diag[key] += 1
+
+    def diagnostic_counts(self):
+        with self._diag_lock:
+            return dict(self._asr_diag)
+
     def reset(self, user_id: int | None = None) -> None:
         if user_id is None:
             self._utterances.clear()
@@ -159,9 +172,12 @@ class SpeechEngine:
 
     def _finish(self, user_id: int) -> list[Command]:
         utterance = self._utterances.pop(user_id)
+        self._note("utterance_finalized")
         if self._armed and self._armed.user_id != user_id:
+            self._note("other_speaker")
             return []
         if utterance.overlong or utterance.loud_bytes < MIN_SPEECH_BYTES:
+            self._note("overlong" if utterance.overlong else "too_short")
             return []
         tail_bytes = utterance.silent_bytes
         if tail_bytes > POST_ROLL_BYTES:
@@ -169,11 +185,25 @@ class SpeechEngine:
         else:
             # Discord can stop sending silence packets after push-to-talk releases.
             pcm = bytes(utterance.pcm) + bytes(POST_ROLL_BYTES - tail_bytes)
-        result = self._decode(pcm, self._armed is not None)
+        self._note("decode_calls")
+        returned = False
+        started_ns = time.perf_counter_ns()
+        try:
+            result = self._decode(pcm, self._armed is not None)
+            returned = True
+        finally:
+            elapsed_ms = (time.perf_counter_ns() - started_ns) // 1_000_000
+            with self._diag_lock:
+                self._asr_diag["decode_ended"] += 1
+                if not returned:
+                    self._asr_diag["decode_errors"] += 1
+                self._asr_diag["decode_last_ms"] = elapsed_ms
+                self._asr_diag["decode_max_ms"] = max(self._asr_diag["decode_max_ms"], elapsed_ms)
         transcript = result.get("text", "").strip()
         words = tuple(transcript.split())
         details = result.get("result") or []
         if not words or "[unk]" in words or tuple(item.get("word") for item in details) != words:
+            self._note("bad_word_metadata" if words else "empty_decode")
             return []
         confidences = [item.get("conf") for item in details]
         if any(
@@ -183,6 +213,7 @@ class SpeechEngine:
             or conf > 1
             for conf in confidences
         ):
+            self._note("low_or_invalid_confidence")
             return []
         # Treat predictable punctuation as syntax only. Never rewrite query words.
         normalized = tuple(word.strip(".,!?;:…").casefold() for word in words)
@@ -190,8 +221,10 @@ class SpeechEngine:
         has_wake = normalized[:wake_count] == self._wake
         if has_wake and len(words) == wake_count:
             self._arm(user_id)
+            self._note("wake_armed")
             return []
         if not has_wake and self._armed is None:
+            self._note("wake_mismatch")
             return []
         consumed = wake_count if has_wake else 0
         command_words = normalized[consumed:]
@@ -210,6 +243,7 @@ class SpeechEngine:
                 command_size = 2
             if len(command_words) == command_size:
                 self._arm(user_id, pending_title=True)
+                self._note("title_armed")
                 return []
             query = transcript.split(maxsplit=consumed + command_size)[-1]
             return self._play(user_id, query)
@@ -222,6 +256,7 @@ class SpeechEngine:
             if command_words == ("трек",):
                 return []
             return self._play(user_id, transcript)
+        self._note("no_match")
         return []
 
     def tick(self) -> list[Command]:

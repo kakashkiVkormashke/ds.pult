@@ -606,6 +606,190 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.guild.voice_client.sink)
         self.assertFalse(self.remote.allowed_user_ids)
 
+    async def test_actual_overflow_purges_accepted_frames_without_feeding(self):
+        import asyncio
+        from queue import Queue
+        from unittest.mock import Mock
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        await self.remote._reconcile()
+        self.remote.engine = Mock()
+        self.remote._frames = Queue(maxsize=2)
+        sink = self.guild.voice_client.sink
+        for _ in range(3):
+            sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
+        with patch("ds_pult.discord_bot.asyncio.sleep", AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.remote._audio_pump()
+        self.assertEqual(self.remote._voice_diag_callbacks, 3)
+        self.assertEqual(self.remote._voice_diag_queued, 2)
+        stats = self.remote._pipeline_diag
+        self.assertEqual((stats["full_pcm"], stats["overflow_flushes"], stats["overflow_purged_pcm"]), (1, 1, 2))
+        self.assertEqual((stats["fed_pcm"], stats["batch_overflow_pcm"]), (0, 0))
+        self.remote.engine.feed.assert_not_called()
+        self.remote.engine.tick.assert_not_called()
+        self.assertTrue(self.remote._frames.empty())
+
+    async def test_queued_worker_age_and_invalidation_are_distinct(self):
+        import time
+        from unittest.mock import Mock
+
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        await self.remote._reconcile()
+        sink = self.guild.voice_client.sink
+        for _ in range(5):
+            sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
+        frames = [self.remote._frames.get_nowait() for _ in range(3)]
+        gen, uid, seen, pcm = frames[0]
+        frames[0] = (gen, uid, time.monotonic() - 0.6, pcm)
+        frames[1] = (gen - 1, uid, seen, pcm)
+        self.remote.engine = Mock()
+        self.remote.engine.feed.return_value = self.remote.engine.tick.return_value = []
+        self.assertEqual(self.remote._recognize(gen, frames, False), [])
+        self.remote.engine.feed.assert_called_once()
+        self.remote.engine.reset.assert_any_call(uid)
+        self.remote._invalidate()
+        t = self.remote._pipeline_diag
+        self.assertEqual(self.remote._voice_diag_queued, 5)
+        self.assertEqual((t["fed_pcm"], t["stale_pcm"], t["wrong_generation_pcm"], t["invalidation_purged_pcm"]), (1, 1, 1, 2))
+        self.assertGreaterEqual(t["worker_age_max_ms"], 590)
+
+    async def test_midbatch_loss_classifies_only_unprocessed_tail_and_suppressed_commands(self):
+        import time
+        from unittest.mock import Mock
+
+        for reason in ("overflow", "generation"):
+            with self.subTest(reason=reason):
+                engine = self.remote.engine = Mock()
+                gen = self.remote.generation
+                self.remote._worker_generation = gen
+                self.remote._overflow = False
+                seen = time.monotonic()
+                frames = [(gen, 42, seen, bytes(3840))] * 3
+
+                def interrupted_feed(*args, **kwargs):
+                    if reason == "overflow":
+                        self.remote._overflow = True
+                    else:
+                        self.remote._invalidate()
+                    return [(42, "skip", None)]
+
+                engine.feed.side_effect = interrupted_feed
+                before = self.remote._pipeline_diag.copy()
+                self.assertEqual(self.remote._recognize(gen, frames, False), [])
+                engine.feed.assert_called_once()
+                engine.reset.assert_called_once_with()
+                engine.tick.assert_not_called()
+                d = self.remote._pipeline_diag - before
+                self.assertEqual((d["fed_pcm"], d["commands_produced"], d[f"commands_lost_{reason}"]), (1, 1, 1))
+                self.assertEqual(d[f"batch_{reason}_pcm"], 2)
+                self.assertEqual(d["overflow_purged_pcm"] + d["invalidation_purged_pcm"], 0)
+
+    async def test_post_tick_overflow_suppresses_command_without_an_extra_reset(self):
+        from unittest.mock import Mock
+        engine = self.remote.engine = Mock()
+        gen = self.remote.generation
+        self.remote._worker_generation = gen
+
+        def tick():
+            self.remote._overflow = True
+            return [(42, "skip", None)]
+
+        engine.tick.side_effect = tick
+        self.assertEqual(self.remote._recognize(gen, [], False), [])
+        engine.reset.assert_not_called()
+        self.assertEqual(self.remote._pipeline_diag["commands_lost_overflow"], 1)
+        self.assertEqual(self.remote._pipeline_diag["batch_overflow_pcm"], 0)
+
+    async def test_utterance_and_exact_decoder_timing_are_content_free(self):
+        import re
+        import struct
+
+        secret = "neverlogthistitle"
+        sample_uid = 918273645
+        sample = struct.pack("<h", 900) * 2400
+        now = [0.0]
+        output = [None]
+        engine = self.remote.engine = SpeechEngine(
+            "unused", wake_phrase="чупеп", decoder=lambda *_: output[0], _clock=lambda: now[0]
+        )
+
+        def result(text, conf=.99):
+            return {"text": text, "result": [{"word": word, "conf": conf} for word in text.split()]}
+
+        cases = [result(""), {"text": secret, "result": []}, result(secret, .1),
+                 result(secret), result("чупеп"), result("скип"), result("чупеп " + secret)]
+        emitted = []
+        for i, current in enumerate(cases, 1):
+            output[0] = current
+            engine.feed(sample_uid, sample)
+            now[0] += .5
+            with patch("ds_pult.recognizer.time.perf_counter_ns", side_effect=[1000, 1000 + i * 1_000_000]):
+                emitted.extend(engine.tick())
+        engine.feed(sample_uid, sample[:32])
+        now[0] += .5
+        engine.tick()
+        self.assertEqual(emitted, [(sample_uid, "skip", None)])
+        d = engine.diagnostic_counts()
+        self.assertEqual((d["utterance_finalized"], d["too_short"], d["decode_calls"], d["decode_ended"]), (8, 1, 7, 7))
+        self.assertEqual((d["decode_last_ms"], d["decode_max_ms"]), (7, 7))
+        for field in ("empty_decode", "bad_word_metadata", "low_or_invalid_confidence", "wake_mismatch", "wake_armed", "no_match"):
+            self.assertEqual(d[field], 1, field)
+        self.assertTrue(all(type(v) is int for v in d.values()))
+        with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
+            self.remote._voice_diagnostic("eligible")
+            self.remote._voice_diagnostic("eligible")
+        self.assertEqual(len(logs.records), 2)  # two lines per eligible summary, never per word/frame.
+        self.assertRegex(logs.output[1], r"\bdecode_last_ms=7\b")
+        for value in (secret, str(sample_uid), "чупеп", "скип"):
+            self.assertNotIn(value, " ".join(logs.output))
+        self.assertTrue(all(re.fullmatch(r"[a-z_]+=[0-9]+", field)
+                            for field in logs.records[1].getMessage().split(": ", 1)[1].split()))
+        self.remote._voice_diag_time = -20
+        # Even a corrupted nonnumeric metric value cannot turn the aggregate into a text sink.
+        with patch.object(engine, "diagnostic_counts", return_value={"decode_calls": secret, secret: 5}):
+            with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
+                self.remote._voice_diagnostic("eligible")
+        self.assertNotIn(secret, " ".join(logs.output))
+
+    async def test_decoder_exception_still_propagates_with_only_numeric_telemetry(self):
+        now = [0.]
+        def fail(*_):
+            raise ValueError("fixture sentinel")
+        engine = SpeechEngine("unused", decoder=fail, _clock=lambda: now[0])
+        engine.feed(42, struct.pack("<h", 1000) * 2400)
+        now[0] = .5
+        with self.assertRaisesRegex(ValueError, "fixture sentinel"):
+            engine.tick()
+        d = engine.diagnostic_counts()
+        self.assertEqual((d["decode_calls"], d["decode_ended"], d["decode_errors"]), (1, 1, 1))
+        self.assertNotIn("fixture sentinel", str(d))
+
+    async def test_relay_diagnostic_preserves_rejection_precedence_and_preview_gate(self):
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        await self.remote._reconcile()
+        gen = self.remote.generation
+        with self.assertNoLogs("ds_pult.discord_bot", "INFO"):
+            await self.remote._relay(42, "bogus", gen)
+            await self.remote._relay(42, "skip", gen - 1)
+            self.remote._gateway_available = False
+            await self.remote._relay(42, "skip", gen)
+            self.remote._gateway_available = True
+            self.remote._overflow = True
+            await self.remote._relay(42, "skip", gen)
+            self.remote._overflow = False
+            with patch.object(self.remote, "_expected_room", return_value=None):
+                await self.remote._relay(42, "skip", gen)
+            await self.remote._relay(44, "skip", gen)
+            await self.remote._relay(42, "skip", gen, "fixture query")
+        with self.assertLogs("ds_pult.discord_bot", "INFO"):
+            await self.remote._relay(42, "skip", gen)
+        d = self.remote._pipeline_diag
+        self.assertEqual(d["relay_input"], 2)
+        for field in ("relay_generation", "relay_offline", "relay_overflow", "relay_voice", "relay_consent", "relay_preview"):
+            self.assertEqual(d[field], 1, field)
+        self.text.send.assert_not_awaited()
+
     async def test_diagnostics_separate_callback_from_eligible_pcm(self):
         self.muzon.voice = SimpleNamespace(channel=self.room)
         with self.assertLogs("ds_pult.discord_bot", level="INFO") as logs:

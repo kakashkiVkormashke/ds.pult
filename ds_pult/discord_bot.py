@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Full, Queue
 from threading import Lock
@@ -12,6 +13,7 @@ import discord
 from discord.voice import VoiceClient
 
 from .protocol import ProtocolError, encode_play, encode_playlist_next, encode_skip
+from .recognizer import SpeechEngine
 
 log = logging.getLogger(__name__)
 _QUEUE_FRAMES = 64
@@ -81,6 +83,7 @@ class _LiveSink(discord.sinks.Sink):
         except Full:
             with self.remote._overflow_lock:
                 self.remote._overflow = True
+            self.remote._tally(full_pcm=1)
         else:
             self.remote._count_voice_frame(queued=True)
 
@@ -109,6 +112,7 @@ class VoiceRemote(discord.Client):
         self._voice_diag_lock = Lock()
         self._voice_diag_callbacks = 0
         self._voice_diag_queued = 0
+        self._pipeline_diag = Counter()
         self._voice_diag_last = None
         self._voice_diag_time = 0.0
         self._frames: Queue[tuple[int, int, float, bytes]] = Queue(_QUEUE_FRAMES)
@@ -130,21 +134,48 @@ class VoiceRemote(discord.Client):
             else:
                 self._voice_diag_callbacks += 1
 
+    def _tally(self, **increments):
+        # Keys are code constants; never interpolate speaker IDs, PCM or recognition output.
+        with self._voice_diag_lock:
+            self._pipeline_diag.update(increments)
+
     def _voice_diagnostic(self, state, *, visible_humans=0, allowed=0, unknown=0, roster_size=0):
         now = time.monotonic()
         summary = (state, visible_humans, allowed, unknown, roster_size)
-        with self._voice_diag_lock:
-            callbacks, queued = self._voice_diag_callbacks, self._voice_diag_queued
         elapsed = now - self._voice_diag_time
         if self._voice_diag_last is None or elapsed >= 15 or (
             elapsed >= 2 and summary != self._voice_diag_last
         ):
             self._voice_diag_last = summary
             self._voice_diag_time = now
-            log.info(
-                "Voice diagnostic: state=%s roster=%d humans=%d unresolved=%d allowed=%d callbacks=%d queued_pcm=%d",
-                state, roster_size, visible_humans, unknown, allowed, callbacks, queued,
+            with self._voice_diag_lock:
+                callbacks, queued = self._voice_diag_callbacks, self._voice_diag_queued
+                counts = self._pipeline_diag.copy()
+            speech = self.engine.diagnostic_counts() if isinstance(self.engine, SpeechEngine) else {}
+            # Only fixed field names and aggregate numbers ever reach these two summaries.
+            transport_fields = (
+                "fed_pcm stale_pcm full_pcm overflow_flushes overflow_purged_pcm batch_overflow_pcm "
+                "invalidations invalidation_purged_pcm batch_generation_pcm wrong_generation_pcm "
+                "inactive_pcm worker_generation_syncs worker_age_max_ms"
             )
+            decision_fields = (
+                "utterance_finalized too_short overlong other_speaker decode_calls decode_ended "
+                "decode_errors decode_last_ms decode_max_ms empty_decode bad_word_metadata "
+                "low_or_invalid_confidence wake_armed wake_mismatch no_match title_armed "
+                "commands_produced commands_lost_overflow commands_lost_generation relay_offline "
+                "relay_generation relay_overflow relay_voice relay_consent relay_input relay_preview"
+            )
+            def fields(keys, values):
+                fixed = ((key, values.get(key, 0)) for key in keys.split())
+                return " ".join(f"{key}={value}" for key, value in fixed if type(value) is int)
+
+            log.info(
+                "Voice diagnostic: state=%s roster=%d humans=%d unresolved=%d allowed=%d "
+                "callbacks=%d queued_pcm=%d queue_now=%d %s",
+                state, roster_size, visible_humans, unknown, allowed, callbacks, queued,
+                self._frames.qsize(), fields(transport_fields, counts),
+            )
+            log.info("Recognition diagnostic: %s", fields(decision_fields, {**counts, **speech}))
 
     def _candidate_room(self):
         guild = self.get_guild(self.config.guild_id)
@@ -278,11 +309,14 @@ class VoiceRemote(discord.Client):
         self.allowed_user_ids = frozenset()
         self._room_id = None
         self._active_roster = frozenset()
+        purged = 0
         while True:
             try:
                 self._frames.get_nowait()
             except Empty:
                 break
+            purged += 1
+        self._tally(invalidations=1, invalidation_purged_pcm=purged)
 
     async def on_ready(self):
         if self._pult_closing or self.is_closed():
@@ -450,29 +484,67 @@ class VoiceRemote(discord.Client):
                 self._invalidate()
                 raise
 
+    def _worker_stop(self, generation):
+        # Same order as the original guard. Use its result for attribution; do not
+        # resample state later to guess why frames/commands were rejected.
+        if generation != self.generation:
+            return "generation"
+        if self._overflow:
+            return "overflow"
+        return None
+
     def _recognize(self, generation, frames, overflow):
         commands = []
-        if self._worker_generation != generation or overflow:
-            self.engine.reset()
-            self._worker_generation = generation
-        if overflow:
-            return commands
-        for frame_generation, uid, seen_at, pcm in frames:
-            if generation != self.generation or self._overflow:
-                self.engine.reset()
-                return []
-            if frame_generation != generation:
-                continue
-            if time.monotonic() - seen_at > _MAX_AUDIO_AGE:
-                self.engine.reset(uid)
-                continue
-            # Use when Discord delivered this frame, not when inference caught up.
-            commands.extend(self.engine.feed(uid, _downsample(pcm), seen_at=seen_at))
-        if generation != self.generation or self._overflow:
-            self.engine.reset()
+        delta = Counter()
+        oldest_age = None
+
+        def abort(reason, remaining):
+            delta[f"batch_{reason}_pcm"] += remaining
+            delta[f"commands_lost_{reason}"] += len(commands)
             return []
-        commands.extend(self.engine.tick())
-        return commands if generation == self.generation and not self._overflow else []
+
+        try:
+            if self._worker_generation != generation or overflow:
+                if self._worker_generation != generation:
+                    delta["worker_generation_syncs"] += 1
+                self.engine.reset()
+                self._worker_generation = generation
+            if overflow:
+                return abort("overflow", len(frames))
+            for i, (frame_generation, uid, seen_at, pcm) in enumerate(frames):
+                if reason := self._worker_stop(generation):
+                    self.engine.reset()
+                    return abort(reason, len(frames) - i)
+                if frame_generation != generation:
+                    delta["wrong_generation_pcm"] += 1
+                    continue
+                age = time.monotonic() - seen_at
+                oldest_age = age if oldest_age is None else max(oldest_age, age)
+                if age > _MAX_AUDIO_AGE:
+                    delta["stale_pcm"] += 1
+                    self.engine.reset(uid)
+                    continue
+                # A feed *call*, not proof of audible speech or a decoder call.
+                mono = _downsample(pcm)
+                delta["fed_pcm"] += 1
+                commands.extend(self.engine.feed(uid, mono, seen_at=seen_at))
+            if reason := self._worker_stop(generation):
+                self.engine.reset()
+                return abort(reason, 0)
+            commands.extend(self.engine.tick())
+            if reason := self._worker_stop(generation):
+                return abort(reason, 0)
+            return commands
+        finally:
+            # One merge per active batch; no telemetry lock per PCM frame in the worker.
+            if delta or commands:
+                delta["commands_produced"] += len(commands)
+                with self._voice_diag_lock:
+                    self._pipeline_diag.update(delta)
+                    if oldest_age is not None and 0 <= oldest_age < float("inf"):
+                        self._pipeline_diag["worker_age_max_ms"] = max(
+                            self._pipeline_diag["worker_age_max_ms"], int(oldest_age * 1000)
+                        )
 
     async def _audio_pump(self):
         loop = asyncio.get_running_loop()
@@ -495,12 +567,15 @@ class VoiceRemote(discord.Client):
                 self._overflow = False
             if overflow:
                 # A dropped interval is never spliced onto fresh speech.
+                purged = len(frames)
                 frames.clear()
                 while True:
                     try:
                         self._frames.get_nowait()
                     except Empty:
                         break
+                    purged += 1
+                self._tally(overflow_flushes=1, overflow_purged_pcm=purged)
             if self._room_id is not None or self._worker_generation != generation:
                 try:
                     commands = await loop.run_in_executor(
@@ -515,19 +590,29 @@ class VoiceRemote(discord.Client):
                     self._invalidate()
                     await self.close()
                     return
+            elif frames:
+                self._tally(inactive_pcm=len(frames))
             await asyncio.sleep(0.05)
 
     async def _relay(self, user_id, action, generation, query=None):
-        if (
-            action not in {"skip", "play", "playlist_next"} or generation != self.generation
-            or not self.is_ready() or not self._gateway_available or self._overflow
-        ):
+        if action not in {"skip", "play", "playlist_next"}:
+            self._tally(relay_input=1)
+            return
+        if generation != self.generation:
+            self._tally(relay_generation=1)
+            return
+        if not self.is_ready() or not self._gateway_available:
+            self._tally(relay_offline=1)
+            return
+        if self._overflow:
+            self._tally(relay_overflow=1)
             return
         room = self._expected_room()
-        if (
-            room is None or room.id != self._room_id or not self._voice_is_live(room)
-            or user_id not in self.allowed_user_ids or not self._roster_is_current(room)
-        ):
+        if room is None or room.id != self._room_id or not self._voice_is_live(room):
+            self._tally(relay_voice=1)
+            return
+        if user_id not in self.allowed_user_ids or not self._roster_is_current(room):
+            self._tally(relay_consent=1)
             return
         envelope = dict(guild_id=room.guild.id, voice_channel_id=room.id, user_id=user_id)
         try:
@@ -537,9 +622,12 @@ class VoiceRemote(discord.Client):
                 encode = encode_skip if action == "skip" else encode_playlist_next
                 content, _metadata = encode(**envelope)
             else:
+                self._tally(relay_input=1)
                 return
         except ProtocolError:
+            self._tally(relay_input=1)
             return
+        self._tally(relay_preview=1)
         # This branch is a locked preview: there is intentionally no Discord
         # message send path, even if a caller mutates configuration at runtime.
         log.info("Preview: recognized %s; no Discord message sent.", action)
