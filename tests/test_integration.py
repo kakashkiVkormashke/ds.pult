@@ -228,7 +228,16 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.remote.get_guild = lambda snowflake: self.guild if snowflake == 54 else None
         self.remote.get_channel = lambda snowflake: self.text if snowflake == 55 else None
 
+    async def test_real_pycord_ready_dispatch_keeps_internal_task_set(self):
+        import asyncio
+        self.remote.on_ready = AsyncMock()
+        self.remote.dispatch("ready")
+        await asyncio.sleep(0)
+        self.remote.on_ready.assert_awaited_once()
+        self.assertIsInstance(self.remote._tasks, set)
+
     async def test_follow_and_discard_bot_unknown_and_stale_frames(self):
+        self.assertIsInstance(self.remote._tasks, set)
         self.muzon.voice = SimpleNamespace(channel=self.room)
         await self.remote._reconcile()
         sink = self.guild.voice_client.sink

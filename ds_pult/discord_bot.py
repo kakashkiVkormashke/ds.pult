@@ -99,7 +99,7 @@ class VoiceRemote(discord.Client):
         self._overflow = False
         self._overflow_lock = Lock()
         self._reconcile_lock = asyncio.Lock()
-        self._tasks: list[asyncio.Task] = []
+        self._pult_tasks: list[asyncio.Task] = []
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ds-pult-asr")
         self._worker_generation = -1
         self._identity_rejected = False
@@ -152,8 +152,8 @@ class VoiceRemote(discord.Client):
             await self.close()
             return
         self._gateway_available = True
-        if not self._tasks:
-            self._tasks = [
+        if not self._pult_tasks:
+            self._pult_tasks = [
                 asyncio.create_task(self._audio_pump(), name="ds-pult-audio"),
                 asyncio.create_task(self._follow_loop(), name="ds-pult-follow"),
             ]
@@ -334,10 +334,10 @@ class VoiceRemote(discord.Client):
     async def close(self):
         self._invalidate()
         me = asyncio.current_task()
-        for task in self._tasks:
+        for task in self._pult_tasks:
             if task is not me:
                 task.cancel()
-        await asyncio.gather(*(task for task in self._tasks if task is not me), return_exceptions=True)
+        await asyncio.gather(*(task for task in self._pult_tasks if task is not me), return_exceptions=True)
         try:
             await super().close()
         finally:
