@@ -20,9 +20,19 @@ MAX_FRAME_BYTES = BYTES_PER_SECOND // 5
 MIN_SPEECH_BYTES = BYTES_PER_SECOND // 8
 RMS_FLOOR = 130
 SILENCE_SECONDS = 0.45
+PRE_ROLL_BYTES = BYTES_PER_SECOND // 5  # 200 ms
+POST_ROLL_BYTES = BYTES_PER_SECOND // 5
 Command = tuple[int, str, str | None]
-PLAY_VERBS = frozenset({"включи", "вруби"})
+PLAY_VERBS = frozenset({"включи", "вруби", "поставь"})
+CANCEL_WORDS = frozenset({("отмена",), ("нет",)})
 SKIP_ALIASES = frozenset({("скипни",), ("поменяй", "трек")})
+
+
+@dataclass
+class _Armed:
+    user_id: int
+    start_deadline: float
+    pending_title: bool = False
 
 
 @dataclass
@@ -35,11 +45,11 @@ class _Utterance:
     overlong: bool = False
 
 
-def _audible(pcm: bytes) -> bool:
+def _audible(pcm: bytes, rms_floor: int) -> bool:
     samples = array("h", pcm)
     if sys.byteorder != "little":
         samples.byteswap()
-    return sum(sample * sample for sample in samples) >= len(samples) * RMS_FLOOR**2
+    return sum(sample * sample for sample in samples) >= len(samples) * rms_floor**2
 
 
 class SpeechEngine:
@@ -54,6 +64,8 @@ class SpeechEngine:
         min_confidence: float = 0.70,
         wake_phrase: str = "музон слушай",
         skip_phrase: str = "скип",
+        decoder: Callable[[bytes, bool], dict] | None = None,
+        rms_floor: int = RMS_FLOOR,
         _clock: Callable[[], float] = time.monotonic,
         _decode: Callable[[bytes, bool], dict] | None = None,
     ):
@@ -70,10 +82,16 @@ class SpeechEngine:
         self._clock = _clock
         self._max_speakers = max_speakers
         self._window = window_seconds
+        if not isinstance(rms_floor, int) or not 1 <= rms_floor <= 32768:
+            raise ValueError("RMS floor must be within PCM range")
+        self._rms_floor = rms_floor
         self._confidence = min_confidence
         self._utterances: dict[int, _Utterance] = {}
-        self._armed: tuple[int, float] | None = None
-        self._decode = _decode if _decode is not None else self._vosk_decoder(model_path)
+        self._preroll: dict[int, tuple[float, bytes]] = {}
+        self._armed: _Armed | None = None
+        if decoder is not None and _decode is not None:
+            raise ValueError("supply only one decoder")
+        self._decode = decoder or _decode or self._vosk_decoder(model_path)
 
     def _vosk_decoder(self, model_path: str | Path) -> Callable[[bytes, bool], dict]:
         from vosk import KaldiRecognizer, Model, SetLogLevel
@@ -107,15 +125,27 @@ class SpeechEngine:
     def reset(self, user_id: int | None = None) -> None:
         if user_id is None:
             self._utterances.clear()
+            self._preroll.clear()
         else:
             self._utterances.pop(user_id, None)
-        if self._armed and (user_id is None or self._armed[0] == user_id):
+            self._preroll.pop(user_id, None)
+        if self._armed and (user_id is None or self._armed.user_id == user_id):
             self._armed = None
+
+    def _arm(self, user_id: int, *, pending_title: bool = False) -> None:
+        self.reset()
+        self._armed = _Armed(user_id, self._clock() + self._window, pending_title)
+
+    def _play(self, user_id: int, title: str) -> list[Command]:
+        if not title or len(title) > MAX_QUERY_LENGTH:
+            return []
+        self.reset()
+        return [(user_id, "play", title)]
 
     def _expire(self, now: float) -> None:
         if self._armed is None:
             return
-        user_id, start_deadline = self._armed
+        user_id, start_deadline = self._armed.user_id, self._armed.start_deadline
         if now < start_deadline:
             return
         current = self._utterances.get(user_id)
@@ -129,11 +159,17 @@ class SpeechEngine:
 
     def _finish(self, user_id: int) -> list[Command]:
         utterance = self._utterances.pop(user_id)
-        if self._armed and self._armed[0] != user_id:
+        if self._armed and self._armed.user_id != user_id:
             return []
         if utterance.overlong or utterance.loud_bytes < MIN_SPEECH_BYTES:
             return []
-        result = self._decode(bytes(utterance.pcm), self._armed is not None)
+        tail_bytes = utterance.silent_bytes
+        if tail_bytes > POST_ROLL_BYTES:
+            pcm = bytes(utterance.pcm[: len(utterance.pcm) - tail_bytes + POST_ROLL_BYTES])
+        else:
+            # Discord can stop sending silence packets after push-to-talk releases.
+            pcm = bytes(utterance.pcm) + bytes(POST_ROLL_BYTES - tail_bytes)
+        result = self._decode(pcm, self._armed is not None)
         transcript = result.get("text", "").strip()
         words = tuple(transcript.split())
         details = result.get("result") or []
@@ -148,32 +184,54 @@ class SpeechEngine:
             for conf in confidences
         ):
             return []
+        # Treat predictable punctuation as syntax only. Never rewrite query words.
+        normalized = tuple(word.strip(".,!?;:…").casefold() for word in words)
         wake_count = len(self._wake)
-        has_wake = words[:wake_count] == self._wake
+        has_wake = normalized[:wake_count] == self._wake
         if has_wake and len(words) == wake_count:
-            self._utterances.clear()
-            self._armed = (user_id, self._clock() + self._window)
+            self._arm(user_id)
             return []
         if not has_wake and self._armed is None:
             return []
         consumed = wake_count if has_wake else 0
-        command_words = words[consumed:]
+        command_words = normalized[consumed:]
+        if command_words in CANCEL_WORDS:
+            self.reset()
+            return []
         if command_words == self._skip or command_words in SKIP_ALIASES:
             self.reset()
             return [(user_id, "skip", None)]
         if command_words == ("дальше",):
             self.reset()
             return [(user_id, "playlist_next", None)]
-        if len(command_words) >= 2 and command_words[0] in PLAY_VERBS:
-            query = transcript.split(maxsplit=consumed + 1)[-1]
-            if len(query) <= MAX_QUERY_LENGTH:
-                self.reset()
-                return [(user_id, "play", query)]
+        if command_words and command_words[0] in PLAY_VERBS:
+            command_size = 1
+            if command_words[0] == "поставь" and command_words[1:2] == ("трек",):
+                command_size = 2
+            if len(command_words) == command_size:
+                self._arm(user_id, pending_title=True)
+                return []
+            query = transcript.split(maxsplit=consumed + command_size)[-1]
+            return self._play(user_id, query)
+        # A standalone wake never makes conversation a title. This mode is only
+        # armed by an explicit play verb with no title, and only for its speaker.
+        if self._armed and self._armed.pending_title and not has_wake:
+            # «Поставь» and «трек» can be split by a short/quiet mic gap.
+            # Do not let a separated placeholder relay as a guessed title;
+            # keep the original deadline instead of extending it with filler.
+            if command_words == ("трек",):
+                return []
+            return self._play(user_id, transcript)
         return []
 
     def tick(self) -> list[Command]:
-        now = self._clock()
+        return self._tick(self._clock())
+
+    def _tick(self, now: float) -> list[Command]:
         self._expire(now)
+        for user_id, (seen_at, _) in tuple(self._preroll.items()):
+            if now - seen_at >= PRE_ROLL_BYTES / BYTES_PER_SECOND:
+                self._preroll.pop(user_id, None)
         events: list[Command] = []
         # If both finalizations are due, the first completed stream wins.
         for user_id, utterance in sorted(
@@ -183,20 +241,33 @@ class SpeechEngine:
                 events.extend(self._finish(user_id))
         return events
 
-    def feed(self, user_id: int, pcm: bytes) -> list[Command]:
-        # Called with 16-bit mono 16 kHz PCM from the voice adapter.
-        events = self.tick()
-        if self._armed and self._armed[0] != user_id:
+    def feed(self, user_id: int, pcm: bytes, *, seen_at: float | None = None) -> list[Command]:
+        # Use the local receipt stamp if the voice worker drained buffered frames.
+        # This prevents ASR runtime from being treated as an artificial speech gap.
+        now = self._clock()
+        if seen_at is not None:
+            if not math.isfinite(seen_at) or seen_at > now:
+                return []
+            now = seen_at
+        events = self._tick(now)
+        if self._armed and self._armed.user_id != user_id:
             return events
         if not pcm or len(pcm) % 2 or len(pcm) > MAX_FRAME_BYTES:
             return events
-        now = self._clock()
-        loud = _audible(pcm)
+        loud = _audible(pcm, self._rms_floor)
         utterance = self._utterances.get(user_id)
         if utterance is None:
-            if not loud or len(self._utterances) >= self._max_speakers:
+            if not loud:
+                if user_id in self._preroll or len(self._preroll) < self._max_speakers:
+                    previous = self._preroll.get(user_id, (now, b""))[1]
+                    self._preroll[user_id] = (now, (previous + pcm)[-PRE_ROLL_BYTES:])
                 return events
-            utterance = _Utterance(last_loud=now, started=now)
+            if len(self._utterances) >= self._max_speakers:
+                return events
+            previous = self._preroll.pop(user_id, (now, b""))[1]
+            # TLS/Discord never receive this padding or real waveform; it is
+            # just a short local context for the recognizer when speech starts.
+            utterance = _Utterance(last_loud=now, started=now, pcm=bytearray(previous))
             self._utterances[user_id] = utterance
         if loud:
             utterance.last_loud = now
@@ -211,6 +282,6 @@ class SpeechEngine:
                 utterance.pcm.clear()
                 utterance.overlong = True
         if utterance.silent_bytes >= BYTES_PER_SECOND * SILENCE_SECONDS:
-            events.extend(self._finish(user_id, now))
+            events.extend(self._finish(user_id))
         return events
 

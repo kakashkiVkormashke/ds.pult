@@ -2,25 +2,48 @@
 
 import argparse
 import logging
-import os
 from pathlib import Path
 import sys
 import wave
 
-from .config import Config
+from .config import Config, SpeechSettings
 
 
-def _model_exists(path: Path) -> bool:
-    return (path / "am" / "final.mdl").is_file() and (path / "conf" / "model.conf").is_file()
+def _model_exists(settings: SpeechSettings | Config) -> bool:
+    names = {
+        "gigaam": ("config.json", "v3_vocab.txt", "v3_ctc.int8.onnx"),
+        "vosk": ("am/final.mdl", "conf/model.conf"),
+    }
+    return all((settings.model_dir / name).is_file() for name in names[settings.asr_backend])
+
+
+def _build_engine(settings: SpeechSettings | Config, *, clock=None):
+    from .recognizer import SpeechEngine
+
+    options = {} if clock is None else {"_clock": clock}
+    if settings.asr_backend == "gigaam":
+        from .gigaam import GigaAMDecoder
+
+        return SpeechEngine(
+            settings.model_dir,
+            wake_phrase="чупеп",
+            decoder=GigaAMDecoder(settings.model_dir, cpu_threads=2),
+            rms_floor=85,
+            **options,
+        )
+    # An explicit comparison mode, not a silent fallback and not the new wake word.
+    return SpeechEngine(settings.model_dir, wake_phrase="музон слушай", **options)
 
 
 def _probe_wav(path: Path) -> int:
     """Feed a local sample through the same command recognizer, offline."""
-    from .recognizer import SpeechEngine
-
-    model = Path(os.environ.get("VOSK_MODEL_DIR", "models/vosk-model-small-ru-0.22"))
-    if not _model_exists(model):
-        print("Укажите распакованную модель Vosk в VOSK_MODEL_DIR.", file=sys.stderr)
+    try:
+        settings = SpeechSettings.from_env()
+    except ValueError as error:
+        print(f"Ошибка настройки: {error}", file=sys.stderr)
+        return 2
+    if not _model_exists(settings):
+        print("Модель распознавания не найдена. Проверьте ASR_MODEL_DIR.", file=sys.stderr)
         return 2
     try:
         with wave.open(str(path), "rb") as wav:
@@ -29,19 +52,19 @@ def _probe_wav(path: Path) -> int:
                 or wav.getsampwidth() != 2
                 or wav.getframerate() != 16000
                 or wav.getcomptype() != "NONE"
-                or not 1 <= wav.getnframes() <= 15 * 16000
+                or not 1 <= wav.getnframes() <= 60 * 16000
             ):
-                print("Нужен PCM WAV: 16 кГц, моно, 16 бит, до 15 секунд.", file=sys.stderr)
+                print("Нужен PCM WAV: 16 кГц, моно, 16 бит, до 60 секунд.", file=sys.stderr)
                 return 2
             now = 0.0
-            engine = SpeechEngine(model, _clock=lambda: now)
+            engine = _build_engine(settings, clock=lambda: now)
             events = []
             while chunk := wav.readframes(320):
                 events.extend(engine.feed(1, chunk))
                 now += len(chunk) / 32000
             now += 1.0
             events.extend(engine.tick())
-    except (OSError, EOFError, ValueError, RuntimeError, wave.Error):
+    except (OSError, EOFError, ImportError, ValueError, RuntimeError, wave.Error):
         print("Не удалось прочитать WAV или загрузить локальную модель.", file=sys.stderr)
         return 2
     for _user, command, title in events:
@@ -70,19 +93,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Ошибка настройки: {error}", file=sys.stderr)
         return 2
 
-    model = Path(config.model_dir)
-    if not _model_exists(model):
-        print("Модель Vosk не найдена. Укажите распакованный каталог в VOSK_MODEL_DIR.", file=sys.stderr)
+    if not _model_exists(config):
+        print("Модель распознавания не найдена. Проверьте ASR_MODEL_DIR.", file=sys.stderr)
         return 2
 
     if args.check_config:
-        print("Настройки и файлы модели найдены. Подключение к Discord не выполнялось.")
+        print(f"Настройки и модель найдены: {config.asr_backend}, только dry-run. Discord не подключён.")
         return 0
 
     from .discord_bot import run
-    from .recognizer import SpeechEngine
-
-    engine = SpeechEngine(model)
+    try:
+        engine = _build_engine(config)
+    except (OSError, ImportError, ValueError, RuntimeError):
+        print("Не удалось загрузить локальную модель распознавания.", file=sys.stderr)
+        return 2
     run(config, engine)
     return 0
 

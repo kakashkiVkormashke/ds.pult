@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ds-pult"
-version = "0.1.0"
+version = "0.1.1.dev0"
 description = "Локальный голосовой пульт для музыкального бота в Discord"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -12,6 +12,8 @@ dependencies = [
   "py-cord[voice] @ git+https://github.com/Pycord-Development/pycord.git@9f7dd1656b8a52910abfc7162c140ab0ac76203c",
   "davey==0.1.6",
   "vosk==0.3.45",
+  "onnx-asr==0.13.0",
+  "onnxruntime==1.32.0",
 ]
 
 [project.optional-dependencies]

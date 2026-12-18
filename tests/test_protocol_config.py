@@ -32,7 +32,8 @@ class ConfigTest(unittest.TestCase):
         self.assertNotIn(ENV["DISCORD_TOKEN"], repr(config))
         self.assertEqual(config.voice_channel_ids, {203, 204})
         self.assertEqual(config.opted_in_user_ids, {105, 106})
-        self.assertFalse(Config.from_env(ENV | {"DRY_RUN": "false"}).dry_run)
+        with self.assertRaises(ConfigError):
+            Config.from_env(ENV | {"DRY_RUN": "false"})
 
     def test_missing_and_invalid_configuration_fails_closed(self):
         for key, value in [

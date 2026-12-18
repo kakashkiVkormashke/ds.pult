@@ -6,6 +6,7 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Full, Queue
+from threading import Lock
 
 import discord
 from discord.voice import VoiceClient
@@ -73,7 +74,8 @@ class _LiveSink(discord.sinks.Sink):
             )
         except Full:
             # Failing closed avoids piecing together unrelated snippets.
-            self.remote._overflow = True
+            with self.remote._overflow_lock:
+                self.remote._overflow = True
 
     def cleanup(self):
         self.finished = True
@@ -95,6 +97,7 @@ class VoiceRemote(discord.Client):
         self._room_id: int | None = None
         self._frames: Queue[tuple[int, int, float, bytes]] = Queue(_QUEUE_FRAMES)
         self._overflow = False
+        self._overflow_lock = Lock()
         self._reconcile_lock = asyncio.Lock()
         self._tasks: list[asyncio.Task] = []
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ds-pult-asr")
@@ -246,14 +249,21 @@ class VoiceRemote(discord.Client):
         if overflow:
             return commands
         for frame_generation, uid, seen_at, pcm in frames:
+            if generation != self.generation or self._overflow:
+                self.engine.reset()
+                return []
             if frame_generation != generation:
                 continue
             if time.monotonic() - seen_at > _MAX_AUDIO_AGE:
                 self.engine.reset(uid)
                 continue
-            commands.extend(self.engine.feed(uid, _downsample(pcm)))
+            # Use when Discord delivered this frame, not when inference caught up.
+            commands.extend(self.engine.feed(uid, _downsample(pcm), seen_at=seen_at))
+        if generation != self.generation or self._overflow:
+            self.engine.reset()
+            return []
         commands.extend(self.engine.tick())
-        return commands
+        return commands if generation == self.generation and not self._overflow else []
 
     async def _audio_pump(self):
         loop = asyncio.get_running_loop()
@@ -265,7 +275,17 @@ class VoiceRemote(discord.Client):
                     frames.append(self._frames.get_nowait())
                 except Empty:
                     break
-            overflow, self._overflow = self._overflow, False
+            with self._overflow_lock:
+                overflow = self._overflow
+                self._overflow = False
+            if overflow:
+                # A dropped interval is never spliced onto fresh speech.
+                frames.clear()
+                while True:
+                    try:
+                        self._frames.get_nowait()
+                    except Empty:
+                        break
             if self._room_id is not None or self._worker_generation != generation:
                 try:
                     commands = await loop.run_in_executor(
@@ -285,7 +305,7 @@ class VoiceRemote(discord.Client):
     async def _relay(self, user_id, action, generation, query=None):
         if (
             action not in {"skip", "play", "playlist_next"} or generation != self.generation
-            or not self.is_ready() or not self._gateway_available
+            or not self.is_ready() or not self._gateway_available or self._overflow
         ):
             return
         room = self._expected_room()
@@ -297,33 +317,19 @@ class VoiceRemote(discord.Client):
         envelope = dict(guild_id=room.guild.id, voice_channel_id=room.id, user_id=user_id)
         try:
             if action == "play":
-                content, metadata = encode_play(**envelope, query=query)
+                content, _metadata = encode_play(**envelope, query=query)
             elif query is None:
                 encode = encode_skip if action == "skip" else encode_playlist_next
-                content, metadata = encode(**envelope)
+                content, _metadata = encode(**envelope)
             else:
                 return
         except ProtocolError:
             return
-        if self.config.dry_run:
-            log.info("Dry-run: recognized %s; no Discord message sent.", action)
-            return
-        channel = self.get_channel(self.config.request_channel_id)
-        if not isinstance(channel, discord.TextChannel) or channel.guild.id != room.guild.id:
-            log.warning("Configured request channel unavailable in the configured server.")
-            return
-        me = channel.guild.me
-        if me is None:
-            return
-        permissions = channel.permissions_for(me)
-        if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
-            log.warning("Request channel needs View Channel, Send Messages and Embed Links.")
-            return
-        await channel.send(
-            content,
-            embed=discord.Embed().set_footer(text=metadata),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        # This branch is a locked preview: there is intentionally no Discord
+        # message send path, even if a caller mutates configuration at runtime.
+        log.info("Preview: recognized %s; no Discord message sent.", action)
+        if action == "play" and self.config.preview_print_track_title:
+            log.info("Preview: recognized track title %r.", content)
 
     async def close(self):
         self._invalidate()
@@ -343,6 +349,8 @@ def make_client(config, engine):
 
 
 def run(config, engine):
+    if not config.dry_run:
+        raise ValueError("This preview cannot send commands: keep DRY_RUN enabled")
     client = make_client(config, engine)
     client.run(config.token)
     if client._identity_rejected:

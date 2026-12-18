@@ -109,6 +109,23 @@ class SpeechRelayTests(unittest.TestCase):
         self.speech(42, 900, "музон слушай включи сырой звук")
         self.assertEqual(self.finish(), [(42, "play", "сырой звук")])
 
+    def test_separate_play_command_marker_is_not_a_title(self):
+        # Real speech can have pauses between the verb, the command marker,
+        # and a title. These are synthetic decoder words, not stored audio.
+        self.speech(42, 900, "музон слушай поставь")
+        self.assertEqual(self.finish(), [])
+        self.speech(42, 901, "трек")
+        self.assertEqual(self.finish(), [])
+        self.speech(43, 902, "посторонний разговор")
+        self.assertEqual(self.finish(), [])
+        self.speech(42, 903, "нейтральное название")
+        [(uid, command, title)] = self.finish()
+        self.assertEqual((uid, command, title), (42, "play", "нейтральное название"))
+        content, footer = encode_play(guild_id=13, voice_channel_id=12, user_id=uid,
+                                      query=title, now=self.now)
+        self.assertEqual(content, title)
+        self.assertEqual(decode_relay(content, footer, now=self.now).user_id, 42)
+
     def test_reset_drops_armed_state_and_pending_frame(self):
         self.speech(42, 900, "музон слушай")
         self.assertEqual(self.finish(), [])
@@ -256,65 +273,49 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.guild.voice_client)
 
     async def test_default_dry_run_never_sends_and_requires_current_human(self):
+        from dataclasses import replace
         self.muzon.voice = SimpleNamespace(channel=self.room)
         await self.remote._reconcile()
-        await self.remote._relay(self.user.id, "skip", self.remote.generation)
+        with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
+            await self.remote._relay(self.user.id, "skip", self.remote.generation)
+        self.assertIn("recognized skip; no Discord message sent", "\n".join(logs.output))
         self.text.send.assert_not_awaited()
 
-        from dataclasses import replace
+        # Directly mutating an otherwise invalid configuration cannot add
+        # a network or text-send path to the preview adapter.
         self.remote.config = replace(self.config, dry_run=False)
         before = self.remote.generation
-        await self.remote._relay(self.guest.id, "skip", before)
-        await self.remote._relay(self.user.id, "skip", before - 1)
+        with self.assertNoLogs("ds_pult.discord_bot", "INFO"):
+            await self.remote._relay(self.guest.id, "skip", before)
+            await self.remote._relay(self.user.id, "skip", before - 1)
+        with self.assertLogs("ds_pult.discord_bot", "INFO"):
+            await self.remote._relay(self.user.id, "skip", before)
         self.text.send.assert_not_awaited()
 
-        await self.remote._relay(self.user.id, "skip", before)
-        self.text.send.assert_awaited_once()
-        (content,), kwargs = self.text.send.await_args
-        self.assertEqual(content, "скип")
-        footer = kwargs["embed"].footer.text
-        self.assertEqual(decode_skip(content, footer).user_id, self.user.id)
-        self.assertFalse(kwargs["allowed_mentions"].everyone)
-
-    async def test_play_message_contains_only_original_title_and_separate_footer(self):
+    async def test_play_title_is_not_logged_unless_local_debug_is_enabled(self):
         from dataclasses import replace
-        self.remote.config = replace(self.config, dry_run=False)
         self.muzon.voice = SimpleNamespace(channel=self.room)
         await self.remote._reconcile()
         title = "это да это нет"
-        await self.remote._relay(self.user.id, "play", self.remote.generation, title)
-        self.text.send.assert_awaited_once()
-        (content,), kwargs = self.text.send.await_args
-        self.assertEqual(content, title)
-        self.assertFalse(kwargs["allowed_mentions"].everyone)
-        footer = kwargs["embed"].footer.text
-        self.assertNotIn(title, footer)
-        relay = decode_relay(content, footer)
-        self.assertEqual((relay.command, relay.user_id, relay.query), ("play", self.user.id, title))
+        with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
+            await self.remote._relay(self.user.id, "play", self.remote.generation, title)
+        joined = "\n".join(logs.output)
+        self.assertIn("recognized play; no Discord message sent", joined)
+        self.assertNotIn(title, joined)
 
-        self.text.send.reset_mock()
-        await self.remote._relay(self.user.id, "play", self.remote.generation, "скип")
-        (content,), kwargs = self.text.send.await_args
-        self.assertEqual(content, "скип")
-        self.assertEqual(decode_relay(content, kwargs["embed"].footer.text).command, "play")
-
-    async def test_playlist_control_distinct_from_skip_and_embeds_required(self):
-        from dataclasses import replace
-        self.remote.config = replace(self.config, dry_run=False)
-        self.muzon.voice = SimpleNamespace(channel=self.room)
-        await self.remote._reconcile()
-        self.text.permissions.embed_links = False
-        await self.remote._relay(self.user.id, "playlist_next", self.remote.generation)
+        self.remote.config = replace(self.config, preview_print_track_title=True)
+        with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
+            await self.remote._relay(self.user.id, "play", self.remote.generation, title)
+        self.assertIn(repr(title), "\n".join(logs.output))
         self.text.send.assert_not_awaited()
 
-        self.text.permissions.embed_links = True
-        await self.remote._relay(self.user.id, "playlist_next", self.remote.generation)
-        self.text.send.assert_awaited_once()
-        (content,), kwargs = self.text.send.await_args
-        self.assertEqual(content, "дальше")
-        relay = decode_relay(content, kwargs["embed"].footer.text)
-        self.assertEqual((relay.command, relay.user_id, relay.query),
-                         ("playlist_next", self.user.id, None))
+    async def test_playlist_control_is_logged_separately_and_never_sent(self):
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        await self.remote._reconcile()
+        with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
+            await self.remote._relay(self.user.id, "playlist_next", self.remote.generation)
+        self.assertIn("recognized playlist_next; no Discord message sent", "\n".join(logs.output))
+        self.text.send.assert_not_awaited()
 
 
 if __name__ == "__main__":
