@@ -145,9 +145,12 @@ class SpeechEngine:
         if self._armed and (user_id is None or self._armed.user_id == user_id):
             self._armed = None
 
-    def _arm(self, user_id: int, *, pending_title: bool = False) -> None:
+    def _arm(self, user_id: int, finalized_at: float, *, pending_title: bool = False) -> None:
         self.reset()
-        self._armed = _Armed(user_id, self._clock() + self._window, pending_title)
+        self._armed = _Armed(user_id, finalized_at + self._window, pending_title)
+
+    def is_loud(self, pcm: bytes) -> bool:
+        return _audible(pcm, self._rms_floor)
 
     def _play(self, user_id: int, title: str) -> list[Command]:
         if not title or len(title) > MAX_QUERY_LENGTH:
@@ -170,8 +173,9 @@ class SpeechEngine:
                 return
         self.reset(user_id)
 
-    def _finish(self, user_id: int) -> list[Command]:
+    def _finish(self, user_id: int, now: float, decode_guard) -> list[Command]:
         utterance = self._utterances.pop(user_id)
+        finalized_at = min(now, utterance.last_loud + SILENCE_SECONDS)
         self._note("utterance_finalized")
         if self._armed and self._armed.user_id != user_id:
             self._note("other_speaker")
@@ -185,6 +189,10 @@ class SpeechEngine:
         else:
             # Discord can stop sending silence packets after push-to-talk releases.
             pcm = bytes(utterance.pcm) + bytes(POST_ROLL_BYTES - tail_bytes)
+        if decode_guard is not None and not decode_guard(user_id, finalized_at):
+            self._note("decode_veto_before")
+            self.reset()
+            return []
         self._note("decode_calls")
         returned = False
         started_ns = time.perf_counter_ns()
@@ -199,6 +207,10 @@ class SpeechEngine:
                     self._asr_diag["decode_errors"] += 1
                 self._asr_diag["decode_last_ms"] = elapsed_ms
                 self._asr_diag["decode_max_ms"] = max(self._asr_diag["decode_max_ms"], elapsed_ms)
+        if decode_guard is not None and not decode_guard(user_id, finalized_at):
+            self._note("decode_veto_after")
+            self.reset()
+            return []
         transcript = result.get("text", "").strip()
         words = tuple(transcript.split())
         details = result.get("result") or []
@@ -220,7 +232,7 @@ class SpeechEngine:
         wake_count = len(self._wake)
         has_wake = normalized[:wake_count] == self._wake
         if has_wake and len(words) == wake_count:
-            self._arm(user_id)
+            self._arm(user_id, finalized_at)
             self._note("wake_armed")
             return []
         if not has_wake and self._armed is None:
@@ -242,7 +254,7 @@ class SpeechEngine:
             if command_words[0] == "поставь" and command_words[1:2] == ("трек",):
                 command_size = 2
             if len(command_words) == command_size:
-                self._arm(user_id, pending_title=True)
+                self._arm(user_id, finalized_at, pending_title=True)
                 self._note("title_armed")
                 return []
             query = transcript.split(maxsplit=consumed + command_size)[-1]
@@ -259,10 +271,15 @@ class SpeechEngine:
         self._note("no_match")
         return []
 
-    def tick(self) -> list[Command]:
-        return self._tick(self._clock())
+    def tick(self, *, seen_at: float | None = None, decode_guard=None) -> list[Command]:
+        now = self._clock()
+        if seen_at is not None:
+            if not math.isfinite(seen_at) or seen_at > now:
+                return []
+            now = seen_at
+        return self._tick(now, decode_guard)
 
-    def _tick(self, now: float) -> list[Command]:
+    def _tick(self, now: float, decode_guard) -> list[Command]:
         self._expire(now)
         for user_id, (seen_at, _) in tuple(self._preroll.items()):
             if now - seen_at >= PRE_ROLL_BYTES / BYTES_PER_SECOND:
@@ -273,10 +290,10 @@ class SpeechEngine:
             self._utterances.items(), key=lambda item: item[1].last_loud
         ):
             if user_id in self._utterances and now - utterance.last_loud >= SILENCE_SECONDS:
-                events.extend(self._finish(user_id))
+                events.extend(self._finish(user_id, now, decode_guard))
         return events
 
-    def feed(self, user_id: int, pcm: bytes, *, seen_at: float | None = None) -> list[Command]:
+    def feed(self, user_id: int, pcm: bytes, *, seen_at: float | None = None, decode_guard=None) -> list[Command]:
         # Use the local receipt stamp if the voice worker drained buffered frames.
         # This prevents ASR runtime from being treated as an artificial speech gap.
         now = self._clock()
@@ -284,12 +301,12 @@ class SpeechEngine:
             if not math.isfinite(seen_at) or seen_at > now:
                 return []
             now = seen_at
-        events = self._tick(now)
+        events = self._tick(now, decode_guard)
         if self._armed and self._armed.user_id != user_id:
             return events
         if not pcm or len(pcm) % 2 or len(pcm) > MAX_FRAME_BYTES:
             return events
-        loud = _audible(pcm, self._rms_floor)
+        loud = self.is_loud(pcm)
         utterance = self._utterances.get(user_id)
         if utterance is None:
             if not loud:
@@ -317,6 +334,6 @@ class SpeechEngine:
                 utterance.pcm.clear()
                 utterance.overlong = True
         if utterance.silent_bytes >= BYTES_PER_SECOND * SILENCE_SECONDS:
-            events.extend(self._finish(user_id))
+            events.extend(self._finish(user_id, now, decode_guard))
         return events
 

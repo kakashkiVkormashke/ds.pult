@@ -1,8 +1,9 @@
+from dataclasses import replace
 from hashlib import sha256
 import json
 import unittest
 
-from ds_pult.config import Config, ConfigError
+from ds_pult.config import Config, ConfigError, MUZON_REQUEST_CHANNEL_ID, TRUSTED_PULT_BOT_ID
 from ds_pult.protocol import (
     PREFIX, ProtocolError, ReplayGuard, decode_relay, decode_skip, encode_play,
     encode_playlist_next, encode_skip,
@@ -19,6 +20,11 @@ ENV = {
     "ALLOWED_VOICE_CHANNEL_IDS": "203, 204",
     "OPTED_IN_USER_IDS": "105, 106",
 }
+LIVE_ENV = ENV | {
+    "DRY_RUN": "false",
+    "PULT_BOT_ID": str(TRUSTED_PULT_BOT_ID),
+    "REQUEST_CHANNEL_ID": str(MUZON_REQUEST_CHANNEL_ID),
+}
 
 
 def wire(data):
@@ -32,8 +38,51 @@ class ConfigTest(unittest.TestCase):
         self.assertNotIn(ENV["DISCORD_TOKEN"], repr(config))
         self.assertEqual(config.voice_channel_ids, {203, 204})
         self.assertEqual(config.opted_in_user_ids, {105, 106})
-        with self.assertRaises(ConfigError):
-            Config.from_env(ENV | {"DRY_RUN": "false"})
+        # A preview does not require the receiver's text channel.
+        self.assertIsNone(Config.from_env(ENV | {"REQUEST_CHANNEL_ID": ""}).request_channel_id)
+        # Existing preview environments keep running without enabling sensitive logs.
+        self.assertFalse(Config.from_env(ENV | {"PREVIEW_PRINT_TRACK_TITLE": "true"}).preview_print_track_title)
+
+    def test_live_requires_explicit_compatible_receiver_settings(self):
+        config = Config.from_env(LIVE_ENV | {"DISCORD_GUILD_ID": str((1 << 64) - 1)})
+        self.assertFalse(config.dry_run)
+        self.assertEqual(config.bot_id, 1429436818499047484)
+        self.assertEqual(config.request_channel_id, 1429229290540503061)
+        self.assertEqual(config.guild_id, (1 << 64) - 1)
+        self.assertFalse(config.preview_print_track_title)
+        for key in ("PULT_BOT_ID", "REQUEST_CHANNEL_ID", "DISCORD_GUILD_ID"):
+            with self.subTest(key=key, missing=True), self.assertRaisesRegex(ConfigError, key):
+                Config.from_env({k: v for k, v in LIVE_ENV.items() if k != key})
+        for key, value in (("PULT_BOT_ID", "104"), ("REQUEST_CHANNEL_ID", "999"),
+                           ("REQUEST_CHANNEL_ID", "private-invalid-input"),
+                           ("DISCORD_GUILD_ID", "0"), ("DRY_RUN", "invalid-mode"),
+                           ("PREVIEW_PRINT_TRACK_TITLE", "true")):
+            with self.subTest(key=key), self.assertRaisesRegex(ConfigError, key) as caught:
+                Config.from_env(LIVE_ENV | {key: value})
+            self.assertNotIn("private-invalid-input", str(caught.exception))
+        with self.assertRaisesRegex(ConfigError, "REQUEST_CHANNEL_ID"):
+            Config.from_env(LIVE_ENV | {"ALLOWED_VOICE_CHANNEL_IDS": str(MUZON_REQUEST_CHANNEL_ID)})
+
+    def test_live_follow_role_keeps_existing_consent_semantics(self):
+        opts = LIVE_ENV | {"FOLLOW_MUZON": "true", "CONSENT_ROLE_NAME": "Чупеп"}
+        for settings in (opts | {"ALLOWED_VOICE_CHANNEL_IDS": ""},
+                         {k: v for k, v in opts.items() if k != "ALLOWED_VOICE_CHANNEL_IDS"}):
+            with self.assertRaisesRegex(ConfigError, "ALLOWED_VOICE_CHANNEL_IDS"):
+                Config.from_env(settings)
+        cfg = Config.from_env(opts)
+        self.assertTrue(cfg.follow_muzon)
+        self.assertEqual(cfg.consent_role_name, "Чупеп")
+        self.assertFalse(cfg.opted_in_user_ids)
+        self.assertEqual(cfg.voice_channel_ids, {203, 204})
+
+    def test_live_validation_also_applies_to_manually_built_configuration(self):
+        cfg = Config.from_env(LIVE_ENV)
+        for override in ({"dry_run": None}, {"bot_id": 104}, {"request_channel_id": None},
+                         {"guild_id": False}, {"guild_id": 1 << 64},
+                         {"voice_channel_ids": frozenset()}, {"voice_channel_ids": frozenset({MUZON_REQUEST_CHANNEL_ID})},
+                         {"preview_print_track_title": True}):
+            with self.subTest(override=override), self.assertRaises(ConfigError):
+                replace(cfg, **override).validate_relay_mode()
 
     def test_missing_and_invalid_configuration_fails_closed(self):
         for key, value in [
@@ -53,8 +102,7 @@ class ConfigTest(unittest.TestCase):
         self.assertFalse(cfg.opted_in_user_ids)
         self.assertTrue(cfg.dry_run)
         self.assertFalse(Config.from_env(ENV).follow_muzon)
-        for values in [{"FOLLOW_MUZON":"yes"}, {"ALLOWED_VOICE_CHANNEL_IDS":""},
-                       {"FOLLOW_MUZON":"true", "DRY_RUN":"false"}]:
+        for values in [{"FOLLOW_MUZON":"yes"}, {"ALLOWED_VOICE_CHANNEL_IDS":""}]:
             with self.assertRaises(ConfigError):
                 Config.from_env(ENV | values)
 

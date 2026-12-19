@@ -38,7 +38,7 @@ def _build_engine(settings: SpeechSettings | Config, *, clock=None):
 def _probe_wav(path: Path) -> int:
     """Feed a local sample through the same command recognizer, offline."""
     try:
-        settings = SpeechSettings.from_env()
+        settings = SpeechSettings.for_probe()
     except ValueError as error:
         print(f"Ошибка настройки: {error}", file=sys.stderr)
         return 2
@@ -98,7 +98,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.check_config:
-        print(f"Настройки и модель найдены: {config.asr_backend}, только dry-run. Discord не подключён.")
+        mode = "dry-run (без отправки)" if config.dry_run else "live (отправка разрешена)"
+        print(f"Настройки и файлы модели проверены: {config.asr_backend}, {mode}. "
+              "Discord не подключён; сообщение не отправлялось.")
         return 0
 
     from .discord_bot import run
@@ -107,7 +109,12 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ImportError, ValueError, RuntimeError):
         print("Не удалось загрузить локальную модель распознавания.", file=sys.stderr)
         return 2
-    run(config, engine)
+    try:
+        run(config, engine)
+    except Exception:
+        # A failed Discord login/HTTP exception may contain a private body.
+        print("Не удалось запустить Discord-клиент. Проверьте конфигурацию и доступ к Discord.", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -9,6 +9,12 @@ _MAX_ID = (1 << 64) - 1
 _ID = re.compile(r"[1-9][0-9]{0,19}")
 
 
+# This receiver admits exactly this sender and this text channel. These public
+# Discord IDs are compatibility checks, never defaults, secrets or consent.
+TRUSTED_PULT_BOT_ID = 1429436818499047484
+MUZON_REQUEST_CHANNEL_ID = 1429229290540503061
+
+
 class ConfigError(ValueError):
     """Raised with a variable name, never a secret or its value."""
 
@@ -23,7 +29,9 @@ def parse_id(value: object, label: str) -> int:
 
 
 def _ids(raw: str, label: str, *, required: bool, max_count: int) -> frozenset[int]:
-    if not raw.strip() and not required:
+    if not raw.strip():
+        if required:
+            raise ConfigError(f"{label} must contain at least one Discord ID")
         return frozenset()
     values = raw.split(",")
     if len(values) > max_count:
@@ -48,10 +56,16 @@ class SpeechSettings:
     preview_print_track_title: bool
 
     @classmethod
-    def from_env(cls, mapping: Mapping[str, str] | None = None) -> "SpeechSettings":
+    def for_probe(cls, mapping: Mapping[str, str] | None = None) -> "SpeechSettings":
+        """The local WAV probe never starts in live mode or needs a Discord token."""
         env = os.environ if mapping is None else mapping
         if not _flag(env, "DRY_RUN", "true"):
-            raise ConfigError("DRY_RUN=false is disabled on this preview branch")
+            raise ConfigError("--probe-wav is offline only: use DRY_RUN=true, not DRY_RUN=false")
+        return cls.from_env(env)
+
+    @classmethod
+    def from_env(cls, mapping: Mapping[str, str] | None = None) -> "SpeechSettings":
+        env = os.environ if mapping is None else mapping
         backend = env.get("ASR_BACKEND", "gigaam").strip().lower()
         if backend not in {"gigaam", "vosk"}:
             raise ConfigError("ASR_BACKEND must be gigaam or vosk")
@@ -82,9 +96,29 @@ class Config:
     follow_muzon: bool = False
     consent_role_name: str | None = None
 
+    def validate_relay_mode(self) -> None:
+        """Check the explicit live target at startup and for manually built configs."""
+        if self.dry_run is True:
+            return
+        if self.dry_run is not False:
+            raise ConfigError("DRY_RUN must be true or false")
+        if type(self.guild_id) is not int or not 1 <= self.guild_id <= _MAX_ID:
+            raise ConfigError("DISCORD_GUILD_ID must be a positive Discord ID")
+        if type(self.bot_id) is not int or self.bot_id != TRUSTED_PULT_BOT_ID:
+            raise ConfigError("PULT_BOT_ID must match the sender trusted by Muzon in live mode")
+        if type(self.request_channel_id) is not int or self.request_channel_id != MUZON_REQUEST_CHANNEL_ID:
+            raise ConfigError("REQUEST_CHANNEL_ID must match Muzon's configured text channel in live mode")
+        if not self.voice_channel_ids:
+            raise ConfigError("ALLOWED_VOICE_CHANNEL_IDS must contain at least one voice channel in live mode")
+        if self.request_channel_id in self.voice_channel_ids:
+            raise ConfigError("REQUEST_CHANNEL_ID cannot also be a voice channel")
+        if self.preview_print_track_title is not False:
+            raise ConfigError("PREVIEW_PRINT_TRACK_TITLE must be false in live mode")
+
     @classmethod
     def from_env(cls, mapping: Mapping[str, str] | None = None) -> "Config":
         env = os.environ if mapping is None else mapping
+        dry_run = _flag(env, "DRY_RUN", "true")
         speech = SpeechSettings.from_env(env)
         token = env.get("DISCORD_TOKEN", "").strip()
         if not token or any(char.isspace() for char in token):
@@ -102,7 +136,7 @@ class Config:
             env.get("OPTED_IN_USER_IDS", ""), "OPTED_IN_USER_IDS", required=False, max_count=16
         )
         voice = _ids(env.get("ALLOWED_VOICE_CHANNEL_IDS", ""), "ALLOWED_VOICE_CHANNEL_IDS",
-                     required=not follow, max_count=16)
+                     required=not follow or not dry_run, max_count=16)
         request_value = env.get("REQUEST_CHANNEL_ID", "").strip()
         request_channel = parse_id(request_value, "REQUEST_CHANNEL_ID") if request_value else None
         if pult == muzon or {pult, muzon} & ignored:
@@ -111,7 +145,7 @@ class Config:
             raise ConfigError("OPTED_IN_USER_IDS must contain only human users")
         if request_channel in voice:
             raise ConfigError("REQUEST_CHANNEL_ID cannot also be a voice channel")
-        return cls(
+        config = cls(
             token=token,
             bot_id=pult,
             muzon_id=muzon,
@@ -120,11 +154,15 @@ class Config:
             request_channel_id=request_channel,
             voice_channel_ids=voice,
             opted_in_user_ids=users,
-            dry_run=True,
+            dry_run=dry_run,
             model_dir=speech.model_dir,
             asr_backend=speech.asr_backend,
-            preview_print_track_title=speech.preview_print_track_title,
+            # Accept a legacy preview env unchanged, but never enable title logs.
+            # In live mode pass the requested flag to validation so it fails loudly.
+            preview_print_track_title=False if dry_run else speech.preview_print_track_title,
             follow_muzon=follow,
             consent_role_name=role,
         )
+        config.validate_relay_mode()
+        return config
 

@@ -259,13 +259,14 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
 
         self.remote._connection.user = SimpleNamespace(id=self.config.bot_id)
         self.remote._audio_pump = idle_worker
+        self.remote._recognition_loop = idle_worker
         self.remote._follow_loop = idle_worker
         self.remote._safe_reconcile = AsyncMock(side_effect=ready.set)
         self.remote.dispatch("ready")
         await asyncio.wait_for(ready.wait(), timeout=1)
         self.assertIsInstance(self.remote._tasks, set)
         workers = tuple(self.remote._pult_tasks)
-        self.assertEqual(len(workers), 2)
+        self.assertEqual(len(workers), 3)
         self.assertTrue(all(not task.done() for task in workers))
         ready.clear()
         self.remote.dispatch("ready")
@@ -386,7 +387,7 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
             await self.remote._relay(self.user.id, "skip", before)
         self.text.send.assert_not_awaited()
 
-    async def test_play_title_is_not_logged_unless_local_debug_is_enabled(self):
+    async def test_play_title_is_never_logged_by_the_connected_adapter(self):
         from dataclasses import replace
         self.muzon.voice = SimpleNamespace(channel=self.room)
         await self.remote._reconcile()
@@ -400,7 +401,7 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.remote.config = replace(self.config, preview_print_track_title=True)
         with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
             await self.remote._relay(self.user.id, "play", self.remote.generation, title)
-        self.assertIn(repr(title), "\n".join(logs.output))
+        self.assertNotIn(title, "\n".join(logs.output))
         self.text.send.assert_not_awaited()
 
     async def test_playlist_control_is_logged_separately_and_never_sent(self):
@@ -410,6 +411,20 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
             await self.remote._relay(self.user.id, "playlist_next", self.remote.generation)
         self.assertIn("recognized playlist_next; no Discord message sent", "\n".join(logs.output))
         self.text.send.assert_not_awaited()
+
+    async def test_live_follow_cannot_capture_outside_approved_voice(self):
+        from dataclasses import replace
+        from ds_pult.config import MUZON_REQUEST_CHANNEL_ID, TRUSTED_PULT_BOT_ID
+        from ds_pult.discord_bot import make_client
+        cfg = replace(self.config, dry_run=False, follow_muzon=True, voice_channel_ids=frozenset({self.second.id}),
+                      request_channel_id=MUZON_REQUEST_CHANNEL_ID, bot_id=TRUSTED_PULT_BOT_ID)
+        remote = make_client(cfg, None)
+        self.addAsyncCleanup(remote.close)
+        remote.get_guild = self.remote.get_guild
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        self.assertIsNone(remote._candidate_room())
+        self.muzon.voice = SimpleNamespace(channel=self.second)
+        self.assertIs(remote._candidate_room(), self.second)
 
     async def test_explicit_follow_any_voice_only_in_configured_guild(self):
         from dataclasses import replace
@@ -630,53 +645,56 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         self.remote.engine.tick.assert_not_called()
         self.assertTrue(self.remote._frames.empty())
 
-    async def test_queued_worker_age_and_invalidation_are_distinct(self):
+    async def test_intake_age_and_invalidation_are_distinct(self):
         import time
-        from unittest.mock import Mock
 
         self.muzon.voice = SimpleNamespace(channel=self.room)
         await self.remote._reconcile()
         sink = self.guild.voice_client.sink
         for _ in range(5):
             sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
-        frames = [self.remote._frames.get_nowait() for _ in range(3)]
-        gen, uid, seen, pcm = frames[0]
-        frames[0] = (gen, uid, time.monotonic() - 0.6, pcm)
-        frames[1] = (gen - 1, uid, seen, pcm)
-        self.remote.engine = Mock()
-        self.remote.engine.feed.return_value = self.remote.engine.tick.return_value = []
-        self.assertEqual(self.remote._recognize(gen, frames, False), [])
-        self.remote.engine.feed.assert_called_once()
-        self.remote.engine.reset.assert_any_call(uid)
+        self.remote._admit_audio()
+        self.assertEqual(self.remote._staged_pcm, 5)
+        gen, uid, seen, pcm = sink.generation, self.user.id, time.monotonic(), bytes(3840)
+        self.remote._frames.put_nowait((gen, uid, seen - .6, pcm))
+        self.remote._frames.put_nowait((gen-1, uid, seen, pcm))
+        self.remote._frames.put_nowait((gen, uid, seen, pcm))
+        self.remote._admit_audio()
+        self.assertEqual(self.remote._staged_pcm, 0)
+        sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
+        sink.write(SimpleNamespace(pcm=bytes(3840)), self.user)
         self.remote._invalidate()
         t = self.remote._pipeline_diag
-        self.assertEqual(self.remote._voice_diag_queued, 5)
-        self.assertEqual((t["fed_pcm"], t["stale_pcm"], t["wrong_generation_pcm"], t["invalidation_purged_pcm"]), (1, 1, 1, 2))
-        self.assertGreaterEqual(t["worker_age_max_ms"], 590)
+        self.assertEqual(self.remote._voice_diag_queued, 7)
+        self.assertEqual((t["fed_pcm"], t["stale_pcm"], t["wrong_generation_pcm"], t["invalidation_purged_pcm"]), (0, 1, 1, 2))
+        self.assertEqual(t["continuity_purged_pcm"], 6)
+        self.assertGreaterEqual(t["ingress_age_max_ms"], 590)
 
     async def test_midbatch_loss_classifies_only_unprocessed_tail_and_suppressed_commands(self):
         import time
+        from ds_pult.discord_bot import _Window
         from unittest.mock import Mock
 
         for reason in ("overflow", "generation"):
             with self.subTest(reason=reason):
                 engine = self.remote.engine = Mock()
                 gen = self.remote.generation
+                epoch = self.remote._worker_epoch = (gen, self.remote._loss_epoch)
                 self.remote._worker_generation = gen
-                self.remote._overflow = False
-                seen = time.monotonic()
-                frames = [(gen, 42, seen, bytes(3840))] * 3
+                now = time.monotonic()
+                work = _Window(epoch, ((42, now, bytes(3840)),) * 3, now, now, None)
 
                 def interrupted_feed(*args, **kwargs):
                     if reason == "overflow":
-                        self.remote._overflow = True
+                        with self.remote._intake_lock:
+                            self.remote._begin_loss_locked(reason)
                     else:
                         self.remote._invalidate()
                     return [(42, "skip", None)]
 
                 engine.feed.side_effect = interrupted_feed
                 before = self.remote._pipeline_diag.copy()
-                self.assertEqual(self.remote._recognize(gen, frames, False), [])
+                self.assertEqual(self.remote._recognize(work, None)[0], [])
                 engine.feed.assert_called_once()
                 engine.reset.assert_called_once_with()
                 engine.tick.assert_not_called()
@@ -685,19 +703,25 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(d[f"batch_{reason}_pcm"], 2)
                 self.assertEqual(d["overflow_purged_pcm"] + d["invalidation_purged_pcm"], 0)
 
-    async def test_post_tick_overflow_suppresses_command_without_an_extra_reset(self):
+    async def test_post_tick_overflow_suppresses_command_and_discards_state(self):
+        import time
+        from ds_pult.discord_bot import _Window
         from unittest.mock import Mock
         engine = self.remote.engine = Mock()
         gen = self.remote.generation
+        epoch = self.remote._worker_epoch = (gen, self.remote._loss_epoch)
         self.remote._worker_generation = gen
+        now = time.monotonic()
+        work = _Window(epoch, (), now, now, None)
 
-        def tick():
-            self.remote._overflow = True
+        def tick(**kwargs):
+            with self.remote._intake_lock:
+                self.remote._begin_loss_locked("overflow")
             return [(42, "skip", None)]
 
         engine.tick.side_effect = tick
-        self.assertEqual(self.remote._recognize(gen, [], False), [])
-        engine.reset.assert_not_called()
+        self.assertEqual(self.remote._recognize(work, None)[0], [])
+        engine.reset.assert_called_once_with()
         self.assertEqual(self.remote._pipeline_diag["commands_lost_overflow"], 1)
         self.assertEqual(self.remote._pipeline_diag["batch_overflow_pcm"], 0)
 
@@ -739,7 +763,8 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("ds_pult.discord_bot", "INFO") as logs:
             self.remote._voice_diagnostic("eligible")
             self.remote._voice_diagnostic("eligible")
-        self.assertEqual(len(logs.records), 2)  # two lines per eligible summary, never per word/frame.
+        self.assertEqual(len(logs.records), 3)  # voice, recognition and delivery; never per frame.
+        self.assertIn("Delivery diagnostic: mode=preview", logs.output[2])
         self.assertRegex(logs.output[1], r"\bdecode_last_ms=7\b")
         for value in (secret, str(sample_uid), "чупеп", "скип"):
             self.assertNotIn(value, " ".join(logs.output))
@@ -775,9 +800,10 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
             self.remote._gateway_available = False
             await self.remote._relay(42, "skip", gen)
             self.remote._gateway_available = True
-            self.remote._overflow = True
+            with self.remote._intake_lock:
+                self.remote._begin_loss_locked("overflow")
             await self.remote._relay(42, "skip", gen)
-            self.remote._overflow = False
+            self.remote._admit_audio()
             with patch.object(self.remote, "_expected_room", return_value=None):
                 await self.remote._relay(42, "skip", gen)
             await self.remote._relay(44, "skip", gen)

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import wave
 
 from ds_pult.__main__ import main
-from ds_pult.config import ConfigError, SpeechSettings
+from ds_pult.config import ConfigError, MUZON_REQUEST_CHANNEL_ID, SpeechSettings, TRUSTED_PULT_BOT_ID
 
 
 class PreviewCliTests(unittest.TestCase):
@@ -27,7 +27,29 @@ class PreviewCliTests(unittest.TestCase):
         for settings in ({"DRY_RUN": "false"}, {"ASR_BACKEND": "remote"},
                          {"PREVIEW_PRINT_TRACK_TITLE": "yes"}):
             with self.assertRaises(ConfigError):
-                SpeechSettings.from_env(settings)
+                SpeechSettings.for_probe(settings)
+
+    def test_check_config_reports_mode_without_loading_model_or_connecting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for filename in ("config.json", "v3_vocab.txt", "v3_ctc.int8.onnx"):
+                (Path(directory) / filename).touch()
+            env = {"DISCORD_TOKEN": "fixture",
+                   "PULT_BOT_ID": str(TRUSTED_PULT_BOT_ID), "MUZON_BOT_ID": "102",
+                   "DISCORD_GUILD_ID": "201", "REQUEST_CHANNEL_ID": str(MUZON_REQUEST_CHANNEL_ID),
+                   "ALLOWED_VOICE_CHANNEL_IDS": "203", "OPTED_IN_USER_IDS": "105",
+                   "ASR_MODEL_DIR": directory}
+            for settings, mode in ((env, "dry-run"), (env | {"DRY_RUN": "false"}, "live")):
+                with (self.subTest(mode=mode),
+                      patch.dict(os.environ, settings, clear=True),
+                      patch.dict("sys.modules", {"ds_pult.discord_bot": None}),
+                      patch("ds_pult.__main__._build_engine") as build,
+                      redirect_stdout(io.StringIO()) as out):
+                    self.assertEqual(main(["--check-config"]), 0)
+                    self.assertIn(mode, out.getvalue())
+                    self.assertIn("Discord не подключён", out.getvalue())
+                    self.assertNotIn(env["REQUEST_CHANNEL_ID"], out.getvalue())
+                    self.assertNotIn(env["DISCORD_TOKEN"], out.getvalue())
+                    build.assert_not_called()
 
     def test_probe_uses_no_discord_token_or_connect_path(self):
         with tempfile.TemporaryDirectory() as directory:
