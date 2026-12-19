@@ -28,6 +28,9 @@ Command = tuple[int, str, str | None]
 PLAY_VERBS = frozenset({"включи", "вруби", "поставь"})
 CANCEL_WORDS = frozenset({("отмена",), ("нет",)})
 SKIP_ALIASES = frozenset({("скипни",), ("поменяй", "трек")})
+_GIGAAM_WHOLE_SKIP_ALIASES = frozenset({
+    ("чепеп", "скип"), ("чепеп", "скийп"), ("чепепскип",), ("чепепскийп",),
+})
 
 
 @dataclass
@@ -70,6 +73,7 @@ class SpeechEngine:
         rms_floor: int = RMS_FLOOR,
         _clock: Callable[[], float] = time.monotonic,
         _decode: Callable[[bytes, bool], dict] | None = None,
+        _gigaam_whole_skip_aliases: bool = False,
     ):
         if not 1 <= max_speakers <= 32:
             raise ValueError("max_speakers must be in [1, 32]")
@@ -81,6 +85,9 @@ class SpeechEngine:
             word.isalpha() for word in self._wake + self._skip
         ):
             raise ValueError("wake and skip phrases must contain ordinary words")
+        self._gigaam_whole_skip_aliases = (
+            _gigaam_whole_skip_aliases is True and self._wake == ("чупеп",) and self._skip == ("скип",)
+        )
         self._clock = _clock
         self._asr_diag = Counter()
         self._diag_lock = Lock()
@@ -229,6 +236,15 @@ class SpeechEngine:
             return []
         # Treat predictable punctuation as syntax only. Never rewrite query words.
         normalized = tuple(word.strip(".,!?;:…").casefold() for word in words)
+        # Only the complete unarmed GigaAM utterance can use the fixed skip aliases.
+        # This cannot arm a command, replace a pending title or relax the .70 floor.
+        if self._gigaam_whole_skip_aliases and self._armed is None and normalized in _GIGAAM_WHOLE_SKIP_ALIASES:
+            if min(confidences) < .70:
+                self._note("low_or_invalid_confidence")
+                return []
+            self._note("gigaam_whole_skip_alias")
+            self.reset()
+            return [(user_id, "skip", None)]
         wake_count = len(self._wake)
         has_wake = normalized[:wake_count] == self._wake
         if has_wake and len(words) == wake_count:

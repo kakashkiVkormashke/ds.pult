@@ -36,7 +36,7 @@ class GigaSpeechTest(unittest.TestCase):
             self.now += .02
             self.assertEqual(self.engine.feed(uid, frame), [])
 
-    def test_exact_name_only_and_command_prefix(self):
+    def test_generic_engine_keeps_exact_name_and_command_prefix(self):
         for text in ("чепеп скип", "чуппеп дальше", "он сказал чупеп дальше", "чупеп не скипай", "чупепа скип"):
             self.assertEqual(self.utterance(text), [])
         self.assertEqual(self.utterance("Чупеп, дальше!"), [(10, "playlist_next", None)])

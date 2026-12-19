@@ -29,6 +29,7 @@ def _build_engine(settings: SpeechSettings | Config, *, clock=None):
             wake_phrase="чупеп",
             decoder=GigaAMDecoder(settings.model_dir, cpu_threads=2),
             rms_floor=85,
+            _gigaam_whole_skip_aliases=True,
             **options,
         )
     # An explicit comparison mode, not a silent fallback and not the new wake word.
