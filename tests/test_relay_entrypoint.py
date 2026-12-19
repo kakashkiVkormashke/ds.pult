@@ -28,7 +28,7 @@ SDK_LOGGERS = (
 )
 
 
-def fixture_env(tmp_path, live):
+def fixture_env(tmp_path, live, follow=False):
     for filename in gigaam.MODEL_FILES:
         (tmp_path / filename).touch()
     values = {
@@ -43,14 +43,16 @@ def fixture_env(tmp_path, live):
     }
     if live:
         values["DRY_RUN"] = "false"
+    if follow:
+        values.update(FOLLOW_MUZON="true", ALLOWED_VOICE_CHANNEL_IDS="")
     return values
 
 
-def run_module(monkeypatch, tmp_path, *, live):
+def run_module(monkeypatch, tmp_path, *, live, follow=False):
     monkeypatch.setattr(sys, "argv", ["ds_pult"])
     loggers = [logging.getLogger(name) for name in SDK_LOGGERS]
     states = [(logger, logger.level, logger.propagate, logger.handlers[:]) for logger in loggers]
-    with patch.dict(os.environ, fixture_env(tmp_path, live), clear=True):
+    with patch.dict(os.environ, fixture_env(tmp_path, live, follow), clear=True):
         try:
             with pytest.raises(SystemExit) as result, warnings.catch_warnings():
                 # test_preview_cli may already have imported ds_pult.__main__.
@@ -142,9 +144,10 @@ def block_network(monkeypatch):
     return attempted
 
 
-@pytest.mark.parametrize("live", [False, True], ids=["default-preview", "explicit-live"])
+@pytest.mark.parametrize(("live", "follow"), [(False, False), (True, False), (True, True)],
+                         ids=["default-preview", "explicit-fixed-live", "explicit-open-follow-live"])
 def test_module_launch_feeds_ready_listener_and_routes_one_play(
-    monkeypatch, tmp_path, caplog, capsys, live,
+    monkeypatch, tmp_path, caplog, capsys, live, follow,
 ):
     attempted = block_network(monkeypatch)
     caplog.set_level(logging.DEBUG)
@@ -180,7 +183,12 @@ def test_module_launch_feeds_ready_listener_and_routes_one_play(
         room = VoiceRoom(client, guild, members.values())
         receiver = TextReceiver(guild, human)
         guild.voice_channels = [room]
-        guild.get_channel = lambda cid: receiver if cid == receiver.id else None
+        channels = {receiver.id: receiver, room.id: room}
+        guild.get_channel = channels.get
+        guild._voice_state_for = room.voice_states.get
+        assert client.config.follow_muzon is follow
+        if follow:
+            assert not client.config.voice_channel_ids
         client._connection.user = bot
         client._connection._add_guild(guild)
         for name in SDK_LOGGERS:
@@ -228,7 +236,7 @@ def test_module_launch_feeds_ready_listener_and_routes_one_play(
     with asyncio.Runner() as runner:
         # Seed the same loop that the SDK would create in a fresh CLI process.
         runner.get_loop()
-        assert run_module(monkeypatch, tmp_path, live=live) == 0
+        assert run_module(monkeypatch, tmp_path, live=live, follow=follow) == 0
     assert attempted == [] and decoded == [True]
     [(counts, messages)] = observed
     assert "Unhandled Discord event; closing the remote." in caplog.text

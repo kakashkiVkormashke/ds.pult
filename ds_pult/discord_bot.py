@@ -246,17 +246,33 @@ class VoiceRemote(discord.Client):
                      "live" if self._send_enabled else "preview", self._relay_queue.qsize(),
                      fields(delivery_fields, counts))
 
+    def _live_follow_enabled(self):
+        return self._send_enabled and self.config.follow_muzon is True
+
+    def _voice_room_in_scope(self, room_id):
+        listed = self.config.voice_channel_ids
+        return room_id in listed or (
+            self.config.follow_muzon is True and (not self._send_enabled or not listed)
+        )
+
     def _candidate_room(self):
         guild = self.get_guild(self.config.guild_id)
         if guild is None or guild.unavailable:
             return None
+        if self._live_follow_enabled():
+            # Pinned Pycord stores one gateway state per user in each guild.
+            # Read that state even with a cold member cache; never search
+            # arbitrary rooms/clients or fall back to a previously used room.
+            voice = guild._voice_state_for(self.config.muzon_id)
+            room = getattr(voice, "channel", None)
+            if (isinstance(room, discord.VoiceChannel) and room.guild is guild
+                    and guild.id == self.config.guild_id and guild.get_channel(room.id) is room
+                    and self._voice_room_in_scope(room.id)):
+                return room
+            return None
         for room in guild.voice_channels:
-            if (
-                isinstance(room, discord.VoiceChannel)
-                and ((self.config.follow_muzon and not self._send_enabled)
-                     or room.id in self.config.voice_channel_ids)
-                and self.config.muzon_id in room.voice_states
-            ):
+            if (isinstance(room, discord.VoiceChannel) and self._voice_room_in_scope(room.id)
+                    and self.config.muzon_id in room.voice_states):
                 return room
         return None
 
@@ -438,22 +454,49 @@ class VoiceRemote(discord.Client):
         self._gateway_available = True
         await self._safe_reconcile()
 
-    async def on_voice_state_update(self, member, before, after):
+    def dispatch(self, event, *args, **kwargs):
+        if self._live_follow_enabled() and not self._pult_closing:
+            # Pycord mutates the gateway cache before dispatching and schedules
+            # the async handler afterwards. Invalidate now: A -> B -> A cannot
+            # restore the old scope before our coroutine gets its first turn.
+            if event == "disconnect":
+                self._gateway_available = False
+                self._invalidate()
+            elif event == "voice_state_update" and len(args) == 3:
+                try:
+                    invalidate = self._voice_breaks_continuity(*args)
+                except Exception:
+                    # Leave handling/reporting to the existing protected event
+                    # coroutine; discard current work without logging payloads.
+                    invalidate = True
+                if invalidate:
+                    self._invalidate()
+            elif event in ("guild_unavailable", "guild_remove") and args:
+                if getattr(args[0], "id", None) == self.config.guild_id:
+                    self._invalidate()
+        super().dispatch(event, *args, **kwargs)
+
+    def _voice_breaks_continuity(self, member, before, after):
         if member.guild.id != self.config.guild_id:
-            return
+            return False
         before_id = getattr(before.channel, "id", None)
         after_id = getattr(after.channel, "id", None)
         remote = member.id == self.config.bot_id
-        deafen_changed = remote and (before.deaf, before.self_deaf) != (
-            after.deaf, after.self_deaf
-        )
+        if remote and (before.deaf, before.self_deaf) != (after.deaf, after.self_deaf):
+            return True
+        if before_id == after_id:
+            return False
+        if remote or member.id == self.config.muzon_id:
+            return True
+        if member.bot:
+            return False
         expected_room = self._expected_room()
-        touches_voice_room = (
+        return (
             self._room_id is not None and self._room_id in {before_id, after_id}
         ) or (expected_room is not None and expected_room.id in {before_id, after_id})
-        if deafen_changed or (before_id != after_id and (
-            remote or member.id == self.config.muzon_id or (not member.bot and touches_voice_room)
-        )):
+
+    async def on_voice_state_update(self, member, before, after):
+        if self._voice_breaks_continuity(member, before, after):
             self._invalidate()
             await self._safe_reconcile()
 
@@ -922,7 +965,7 @@ class VoiceRemote(discord.Client):
                                  any(unicodedata.category(c).startswith("C") for c in wire.content)):
             self._delivery_event(seq, action, "send_receiver_format")
             return
-        if room.id not in self.config.voice_channel_ids:
+        if not self._voice_room_in_scope(room.id):
             self._delivery_event(seq, action, "relay_voice")
             return
         # Use the same 24-char nonce in the footer and platform create-message
@@ -989,7 +1032,7 @@ class VoiceRemote(discord.Client):
                 or config.bot_id != TRUSTED_PULT_BOT_ID or getattr(self.user, "id", None) != config.bot_id
                 or config.request_channel_id != MUZON_REQUEST_CHANNEL_ID or room.guild.id != config.guild_id
                 or room.guild.id != item.guild_id or room.id != item.room_id
-                or room.id not in config.voice_channel_ids):
+                or not self._voice_room_in_scope(room.id)):
             event("send_target")
             return
         target = room.guild.get_channel(config.request_channel_id)

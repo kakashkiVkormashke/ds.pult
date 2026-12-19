@@ -421,10 +421,22 @@ class DiscordVoiceRelayTests(unittest.IsolatedAsyncioTestCase):
         remote = make_client(cfg, None)
         self.addAsyncCleanup(remote.close)
         remote.get_guild = self.remote.get_guild
+        self.guild._voice_state_for = lambda uid: self.muzon.voice if uid == self.muzon.id else None
+        self.guild.get_channel = lambda cid: next((c for c in self.guild.voice_channels if c.id == cid), None)
         self.muzon.voice = SimpleNamespace(channel=self.room)
         self.assertIsNone(remote._candidate_room())
         self.muzon.voice = SimpleNamespace(channel=self.second)
         self.assertIs(remote._candidate_room(), self.second)
+
+    async def test_preview_follow_keeps_existing_outside_list_behavior(self):
+        from dataclasses import replace
+        self.remote.config = replace(self.config, follow_muzon=True, voice_channel_ids=frozenset({self.second.id}))
+        self.muzon.voice = SimpleNamespace(channel=self.room)
+        self.assertIs(self.remote._expected_room(), self.room)
+        await self.remote._reconcile()
+        await self.remote._relay(self.user.id, "skip", self.remote.generation)
+        self.assertEqual(self.remote._pipeline_diag["relay_preview"], 1)
+        self.text.send.assert_not_awaited()
 
     async def test_explicit_follow_any_voice_only_in_configured_guild(self):
         from dataclasses import replace

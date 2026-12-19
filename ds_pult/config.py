@@ -108,8 +108,13 @@ class Config:
             raise ConfigError("PULT_BOT_ID must match the sender trusted by Muzon in live mode")
         if type(self.request_channel_id) is not int or self.request_channel_id != MUZON_REQUEST_CHANNEL_ID:
             raise ConfigError("REQUEST_CHANNEL_ID must match Muzon's configured text channel in live mode")
-        if not self.voice_channel_ids:
-            raise ConfigError("ALLOWED_VOICE_CHANNEL_IDS must contain at least one voice channel in live mode")
+        if self.follow_muzon is not True and not self.voice_channel_ids:
+            raise ConfigError("ALLOWED_VOICE_CHANNEL_IDS must contain at least one voice channel in fixed live mode")
+        if self.follow_muzon is True and (
+            type(self.muzon_id) is not int or not 1 <= self.muzon_id <= _MAX_ID
+            or self.muzon_id == self.bot_id or self.muzon_id in self.ignored_bot_ids
+        ):
+            raise ConfigError("MUZON_BOT_ID must be a distinct Discord bot ID when following in live mode")
         if self.request_channel_id in self.voice_channel_ids:
             raise ConfigError("REQUEST_CHANNEL_ID cannot also be a voice channel")
         if self.preview_print_track_title is not False:
@@ -136,7 +141,7 @@ class Config:
             env.get("OPTED_IN_USER_IDS", ""), "OPTED_IN_USER_IDS", required=False, max_count=16
         )
         voice = _ids(env.get("ALLOWED_VOICE_CHANNEL_IDS", ""), "ALLOWED_VOICE_CHANNEL_IDS",
-                     required=not follow or not dry_run, max_count=16)
+                     required=not follow, max_count=16)
         request_value = env.get("REQUEST_CHANNEL_ID", "").strip()
         request_channel = parse_id(request_value, "REQUEST_CHANNEL_ID") if request_value else None
         if pult == muzon or {pult, muzon} & ignored:

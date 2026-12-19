@@ -67,8 +67,14 @@ class ConfigTest(unittest.TestCase):
         opts = LIVE_ENV | {"FOLLOW_MUZON": "true", "CONSENT_ROLE_NAME": "Чупеп"}
         for settings in (opts | {"ALLOWED_VOICE_CHANNEL_IDS": ""},
                          {k: v for k, v in opts.items() if k != "ALLOWED_VOICE_CHANNEL_IDS"}):
+            cfg = Config.from_env(settings)
+            self.assertTrue(cfg.follow_muzon)
+            self.assertFalse(cfg.dry_run)
+            self.assertFalse(cfg.voice_channel_ids)
+            self.assertEqual(cfg.consent_role_name, "Чупеп")
+            self.assertFalse(cfg.opted_in_user_ids)
             with self.assertRaisesRegex(ConfigError, "ALLOWED_VOICE_CHANNEL_IDS"):
-                Config.from_env(settings)
+                Config.from_env(settings | {"FOLLOW_MUZON": "false"})
         cfg = Config.from_env(opts)
         self.assertTrue(cfg.follow_muzon)
         self.assertEqual(cfg.consent_role_name, "Чупеп")
@@ -83,6 +89,15 @@ class ConfigTest(unittest.TestCase):
                          {"preview_print_track_title": True}):
             with self.subTest(override=override), self.assertRaises(ConfigError):
                 replace(cfg, **override).validate_relay_mode()
+
+    def test_live_follow_manual_config_cannot_follow_self_or_an_invalid_id(self):
+        cfg = replace(Config.from_env(LIVE_ENV), follow_muzon=True, voice_channel_ids=frozenset())
+        cfg.validate_relay_mode()
+        for identity in (None, True, 0, 1 << 64, cfg.bot_id, next(iter(cfg.ignored_bot_ids))):
+            with self.subTest(identity=identity), self.assertRaisesRegex(ConfigError, "MUZON_BOT_ID"):
+                replace(cfg, muzon_id=identity).validate_relay_mode()
+        with self.assertRaisesRegex(ConfigError, "ALLOWED_VOICE_CHANNEL_IDS"):
+            replace(cfg, follow_muzon="true").validate_relay_mode()
 
     def test_missing_and_invalid_configuration_fails_closed(self):
         for key, value in [
