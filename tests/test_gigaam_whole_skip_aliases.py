@@ -7,11 +7,22 @@ from unittest.mock import patch
 
 import pytest
 
-from ds_pult import __main__ as program, config, gigaam
+from ds_pult import __main__ as program, config, gigaam, recognizer
 from ds_pult.recognizer import SpeechEngine
 
 
-ALIASES = ("чепеп скип", "чепеп скийп", "чепепскип", "чепепскийп")
+APPROVED_STEMS = (
+    "чупеп чепеп чапеп чупец чупейп чупэп чюпеп чипеп чопеп "
+    "чупип чупоп чупэпп чупепп чупейпп чупек чупет чупеб чупеф "
+    "чупеш чупещ чупесп чупель чуеп чупе чуппеп"
+).split()
+CANONICAL = ("чупеп", "скип")
+APPROVED_TEXT = (
+    {f"{stem} {verb}" for stem in APPROVED_STEMS for verb in ("скип", "скийп")}
+    | {f"{stem}{verb}" for stem in APPROVED_STEMS for verb in ("скип", "скийп")}
+    | {"чупецкип", "чу пеп скип"}
+)
+ALIASES = tuple(sorted(APPROVED_TEXT - {"чупеп скип"}))
 ACTOR, OTHER = 51, 52
 LOUD = b"\x84\x03" * 320
 SILENCE = b"\x00\x00" * 320
@@ -58,20 +69,32 @@ def factory_gigaam(monkeypatch, tmp_path):
     return utterances
 
 
-@pytest.mark.parametrize("text", (*ALIASES, "ЧЕПЕП, СКИЙП!", "ЧЕПЕПСКИП."))
-def test_factory_accepts_only_complete_normalized_alias_once(factory_gigaam, text):
+def test_exact_approved_surface_inventory_and_canonical_route():
+    expected = frozenset(tuple(text.split()) for text in APPROVED_TEXT)
+    assert len(APPROVED_STEMS) == len(set(APPROVED_STEMS)) == 25
+    assert len(expected) == 102
+    assert recognizer._GIGAAM_WHOLE_SKIP_FORMS == expected
+    assert recognizer._GIGAAM_WHOLE_SKIP_ALIASES == expected - {CANONICAL}
+
+
+@pytest.mark.parametrize("text", (*sorted(APPROVED_TEXT), "ЧЕПЕП, СКИЙП!", "ЧЕПЕПСКИП.", "Чупеп, скип!"))
+def test_factory_accepts_each_complete_normalized_form_once(factory_gigaam, text):
     assert factory_gigaam.say(text, confidence=.70) == [(ACTOR, "skip", None)]
-    assert factory_gigaam.engine.diagnostic_counts()["gigaam_whole_skip_alias"] == 1
+    expected_aliases = 0 if text in {"чупеп скип", "Чупеп, скип!"} else 1
+    assert factory_gigaam.engine.diagnostic_counts().get("gigaam_whole_skip_alias", 0) == expected_aliases
     assert factory_gigaam.engine.tick() == []
     assert factory_gigaam.say("скип") == []
 
 
 @pytest.mark.parametrize("text", [
-    "скип", "скийп", "скипни", "чепеп", "чепепский", "чупепски", "чупепскип", "чупепскийп",
-    "чупеп скийп", "чепеп ски", "чепеп скипай", "чепепскипни", "чепепскийпа", "суперчепепскип",
+    "скип", "скийп", "скипни", "чепеп", "чепепский", "чупепски",
+    "чепеп ски", "чепеп скипай", "чепепскипни", "чепепскийпа", "суперчепепскип",
+    "чупеп-скип", "чупеп ски-п", "чу-пепскип", "чупеп — скип", "чопепа скип",
+    "чу пеп скийп", "чу пепскип", "чупецкийп", "не чупецкип", "чу пеп скип потом",
     "он сказал чепеп скип", "не чепепскип", "чепеп не скип", "чепепскийп потом", "чепеп включи трек",
     "чепеп, дальше", "чепепдальше", "чепепвруби", "чепеп с к и п", "чепепскип дальше",
     "чепепскип чепепскип", "чепеп скип чупеп скип", "чупеп скип чепеп скийп",
+    "чупепскип чупепскип", "чу пеп скип чупеп скип", "чупеп скип чупеп скип",
     "чупеп скип чупеп скип", "чепеп скийп чепеп скип", "чуппеп дальше", "чупепа скип",
 ])
 def test_no_generic_fuzzy_prefix_suffix_partial_or_duplicate(factory_gigaam, text):
@@ -82,6 +105,8 @@ def test_no_generic_fuzzy_prefix_suffix_partial_or_duplicate(factory_gigaam, tex
 @pytest.mark.parametrize("text,scores", [
     ("чепеп скип", (.699, .99)), ("чепеп скип", (.99, .699)),
     ("чепеп скийп", (.99, float("nan"))), ("чепепскип", (.699,)), ("чепепскийп", (1.01,)),
+    ("чу пеп скип", (.699, .99, .99)), ("чу пеп скип", (.99, .699, .99)),
+    ("чу пеп скип", (.99, .99, .699)),
 ])
 def test_each_token_must_pass_original_confidence_gate(factory_gigaam, text, scores):
     assert factory_gigaam.say(text, confidence=scores) == []
@@ -134,11 +159,24 @@ def test_standalone_alias_never_arms_and_only_original_armed_actor_can_skip(fact
     assert g.engine.diagnostic_counts().get("gigaam_whole_skip_alias", 0) == 0
 
 
+@pytest.mark.parametrize("stem", [stem for stem in APPROVED_STEMS if stem != "чупеп"])
+def test_noncanonical_stems_never_arm_a_separate_command(factory_gigaam, stem):
+    assert factory_gigaam.say(stem) == []
+    assert factory_gigaam.say("скип") == []
+    assert factory_gigaam.engine.diagnostic_counts().get("wake_armed", 0) == 0
+
+
 @pytest.mark.parametrize("text", ALIASES)
 def test_pending_title_owned_by_caller_is_not_stolen(factory_gigaam, text):
     assert factory_gigaam.say("чупеп включи") == []
     assert factory_gigaam.say(text, actor=OTHER) == []
-    assert factory_gigaam.say(text) == [(ACTOR, "play", text)]
+    if text == "чупеп скийп":
+        # The genuine wake prefix keeps the original unrecognized-command
+        # behavior and leaves the pending title available for the same speaker.
+        assert factory_gigaam.say(text) == []
+        assert factory_gigaam.say("Пример названия") == [(ACTOR, "play", "Пример названия")]
+    else:
+        assert factory_gigaam.say(text) == [(ACTOR, "play", text)]
     assert factory_gigaam.engine.diagnostic_counts().get("gigaam_whole_skip_alias", 0) == 0
 
 
@@ -182,9 +220,10 @@ def test_unmodified_offline_cli_uses_gigaam_factory_alias(tmp_path, monkeypatch,
     assert captured.out == "skip\n"
 
 
+@pytest.mark.parametrize("phrase,scores", [("чепеп скийп", (.748, .80)), ("чу пеп скип", (.80, .81, .82))])
 @pytest.mark.parametrize("scenario", ["consented", "no_role", "role_revoked_while_decoding"])
 def test_factory_alias_routes_only_through_current_consent_and_real_preview(
-    scenario, tmp_path, monkeypatch, capsys,
+    scenario, phrase, scores, tmp_path, monkeypatch, capsys,
 ):
     import asyncio
     import logging
@@ -208,7 +247,7 @@ def test_factory_alias_routes_only_through_current_consent_and_real_preview(
         entered.set()
         if not release.wait(2):
             raise AssertionError("Synthetic gate barrier timed out")
-        return response("чепеп скийп", (.748, .80))
+        return response(phrase, scores)
 
     async def until(predicate):
         async with asyncio.timeout(3):
@@ -290,4 +329,4 @@ def test_factory_alias_routes_only_through_current_consent_and_real_preview(
     assert captured == ([(1, 1)] if scenario == "consented" else [(0, 0)])
     assert sends == [] and network_attempts == []
     console = capsys.readouterr()
-    assert "чепеп скийп" not in console.out + console.err
+    assert phrase not in console.out + console.err

@@ -28,9 +28,19 @@ Command = tuple[int, str, str | None]
 PLAY_VERBS = frozenset({"включи", "вруби", "поставь"})
 CANCEL_WORDS = frozenset({("отмена",), ("нет",)})
 SKIP_ALIASES = frozenset({("скипни",), ("поменяй", "трек")})
-_GIGAAM_WHOLE_SKIP_ALIASES = frozenset({
-    ("чепеп", "скип"), ("чепеп", "скийп"), ("чепепскип",), ("чепепскийп",),
-})
+# Approved finite set of complete decoder outputs, not a fuzzy wake matcher.
+_GIGAAM_SKIP_STEMS = (
+    "чупеп", "чепеп", "чапеп", "чупец", "чупейп", "чупэп", "чюпеп", "чипеп", "чопеп",
+    "чупип", "чупоп", "чупэпп", "чупепп", "чупейпп", "чупек", "чупет", "чупеб", "чупеф",
+    "чупеш", "чупещ", "чупесп", "чупель", "чуеп", "чупе", "чуппеп",
+)
+_GIGAAM_WHOLE_SKIP_FORMS = frozenset(
+    phrase
+    for stem in _GIGAAM_SKIP_STEMS
+    for phrase in ((stem, "скип"), (stem + "скип",), (stem, "скийп"), (stem + "скийп",))
+) | frozenset({("чупецкип",), ("чу", "пеп", "скип")})
+# Keep the existing canonical command on its original path and diagnostics.
+_GIGAAM_WHOLE_SKIP_ALIASES = _GIGAAM_WHOLE_SKIP_FORMS - {("чупеп", "скип")}
 
 
 @dataclass
